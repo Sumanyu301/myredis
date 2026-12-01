@@ -1,0 +1,107 @@
+package com.myredis.core;
+
+import java.util.ArrayList;
+import java.util.List;
+
+import static java.nio.charset.StandardCharsets.UTF_8;
+
+public final class Resp {
+
+    public record Decoded(Object value, int delta) {}
+
+    private Resp() {}
+
+    public static Object decode(byte[] data) {
+        return decodeOne(data, 0).value();
+    }
+
+    public static List<String> decodeArrayString(byte[] data) {
+        if (!(decode(data) instanceof List<?> items)) {
+            throw new IllegalArgumentException("expected an array");
+        }
+        List<String> tokens = new ArrayList<>(items.size());
+        for (Object item : items) {
+            if (!(item instanceof String token)) {
+                throw new IllegalArgumentException("expected an array of strings");
+            }
+            tokens.add(token);
+        }
+        return tokens;
+    }
+
+    public static byte[] encode(String value, boolean isSimple) {
+        String encoded = isSimple
+                ? "+" + value + "\r\n"
+                : "$" + value.getBytes(UTF_8).length + "\r\n" + value + "\r\n";
+        return encoded.getBytes(UTF_8);
+    }
+
+    public static byte[] encodeError(String message) {
+        return ("-" + message + "\r\n").getBytes(UTF_8);
+    }
+
+    public static Decoded decodeOne(byte[] data, int start) {
+        if (start >= data.length) {
+            throw new IllegalArgumentException("no data");
+        }
+        return switch (data[start]) {
+            case '+' -> readSimpleString(data, start);
+            case '-' -> readError(data, start);
+            case ':' -> readInteger(data, start);
+            case '$' -> readBulkString(data, start);
+            case '*' -> readArray(data, start);
+            default -> throw new IllegalArgumentException("unknown RESP type: " + (char) data[start]);
+        };
+    }
+
+    private static Decoded readSimpleString(byte[] data, int start) {
+        int pos = start + 1;
+        while (pos < data.length && data[pos] != '\r') {
+            pos++;
+        }
+        if (pos + 1 >= data.length) {
+            throw new IllegalArgumentException("incomplete line");
+        }
+        String value = new String(data, start + 1, pos - start - 1, UTF_8);
+        return new Decoded(value, pos + 2 - start);
+    }
+
+    private static Decoded readError(byte[] data, int start) {
+        return readSimpleString(data, start);
+    }
+
+    private static Decoded readInteger(byte[] data, int start) {
+        Decoded line = readSimpleString(data, start);
+        return new Decoded(Long.parseLong((String) line.value()), line.delta());
+    }
+
+    private static Decoded readBulkString(byte[] data, int start) {
+        Decoded header = readInteger(data, start);
+        int length = Math.toIntExact((Long) header.value());
+        if (length < 0) {
+            return new Decoded(null, header.delta());
+        }
+        int pos = start + header.delta();
+        if (pos + length + 2 > data.length) {
+            throw new IllegalArgumentException("incomplete bulk string");
+        }
+        String value = new String(data, pos, length, UTF_8);
+        return new Decoded(value, pos + length + 2 - start);
+    }
+
+    private static Decoded readArray(byte[] data, int start) {
+        Decoded header = readInteger(data, start);
+        int count = Math.toIntExact((Long) header.value());
+        if (count < 0) {
+            return new Decoded(null, header.delta());
+        }
+        int pos = start + header.delta();
+        List<Object> elements = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            Decoded element = decodeOne(data, pos);
+            elements.add(element.value());
+            pos += element.delta();
+        }
+        return new Decoded(elements, pos - start);
+    }
+}
