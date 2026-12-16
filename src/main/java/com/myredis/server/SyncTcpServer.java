@@ -12,6 +12,7 @@ public class SyncTcpServer {
 
     private final String host;
     private final int port;
+    private final RequestHandler handler = RequestHandler.withSystemClock();
     private int connectionCount = 0;
 
     public SyncTcpServer(String host, int port) {
@@ -42,7 +43,7 @@ public class SyncTcpServer {
         byte[] buffer = new byte[RequestHandler.MAX_READ_BYTES];
 
         for (int n = in.read(buffer); n != -1; n = in.read(buffer)) {
-            out.write(RequestHandler.handle(Arrays.copyOf(buffer, n)));
+            out.write(handler.handle(Arrays.copyOf(buffer, n)));
         }
     }
 }

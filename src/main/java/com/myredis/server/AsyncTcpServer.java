@@ -16,6 +16,7 @@ public class AsyncTcpServer {
 
     private final String host;
     private final int port;
+    private final RequestHandler handler = RequestHandler.withSystemClock();
     private final ByteBuffer readBuffer = ByteBuffer.allocate(RequestHandler.MAX_READ_BYTES);
     private int concurrentClients = 0;
 
@@ -83,7 +84,7 @@ public class AsyncTcpServer {
             }
 
             byte[] request = Arrays.copyOf(readBuffer.array(), n);
-            ByteBuffer reply = ByteBuffer.wrap(RequestHandler.handle(request));
+            ByteBuffer reply = ByteBuffer.wrap(handler.handle(request));
             while (reply.hasRemaining()) {
                 client.write(reply);
             }

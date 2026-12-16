@@ -24,6 +24,6 @@ class RequestHandlerTest {
     }
 
     private static String handle(String request) {
-        return new String(RequestHandler.handle(request.getBytes(UTF_8)), UTF_8);
+        return new String(RequestHandler.withSystemClock().handle(request.getBytes(UTF_8)), UTF_8);
     }
 }
