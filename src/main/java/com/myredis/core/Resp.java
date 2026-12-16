@@ -40,6 +40,14 @@ public final class Resp {
         return ("-" + message + "\r\n").getBytes(UTF_8);
     }
 
+    public static byte[] encodeInteger(long value) {
+        return (":" + value + "\r\n").getBytes(UTF_8);
+    }
+
+    public static byte[] encodeNil() {
+        return "$-1\r\n".getBytes(UTF_8);
+    }
+
     public static Decoded decodeOne(byte[] data, int start) {
         if (start >= data.length) {
             throw new IllegalArgumentException("no data");
