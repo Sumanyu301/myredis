@@ -2,15 +2,18 @@ package com.myredis.core;
 
 import org.junit.jupiter.api.Test;
 
+import java.util.Random;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class StoreTest {
 
     private final ManualClock clock = new ManualClock();
-    private final Store store = new Store(clock);
+    private final Store store = new Store(clock, new Random(42));
 
     @Test
     void readingAnExpiredKeyRemovesItFromMemory() {
@@ -36,6 +39,76 @@ class StoreTest {
         clock.advanceMillis(1_000);
         assertFalse(store.delete("k"));
         assertEquals(0, store.size());
+    }
+
+    @Test
+    void activeExpiryRemovesExpiredKeysWithoutAnyReads() {
+        for (int i = 0; i < 500; i++) {
+            store.put("dead" + i, expiringIn(1_000));
+        }
+        clock.advanceMillis(1_000);
+
+        assertEquals(500, store.deleteExpiredKeys());
+        assertEquals(0, store.size());
+    }
+
+    @Test
+    void activeExpiryNeverTouchesLiveKeys() {
+        for (int i = 0; i < 100; i++) {
+            store.put("dead" + i, expiringIn(1_000));
+            store.put("later" + i, expiringIn(60_000));
+            store.put("forever" + i, persistent());
+        }
+        clock.advanceMillis(1_000);
+
+        int deleted = store.deleteExpiredKeys();
+
+        assertTrue(deleted > 0);
+        assertEquals(300 - deleted, store.size());
+        for (int i = 0; i < 100; i++) {
+            assertNotNull(store.get("later" + i));
+            assertNotNull(store.get("forever" + i));
+        }
+    }
+
+    @Test
+    void stragglersLeftByActiveExpiryAreStillHiddenAndRemovedOnRead() {
+        for (int i = 0; i < 100; i++) {
+            store.put("dead" + i, expiringIn(1_000));
+            store.put("later" + i, expiringIn(60_000));
+        }
+        clock.advanceMillis(1_000);
+        store.deleteExpiredKeys();
+        assertTrue(store.size() > 100);
+
+        for (int i = 0; i < 100; i++) {
+            assertNull(store.get("dead" + i));
+        }
+        assertEquals(100, store.size());
+    }
+
+    @Test
+    void activeExpiryStopsEarlyWhenMostSampledKeysAreAlive() {
+        for (int i = 0; i < 1_000; i++) {
+            store.put("later" + i, expiringIn(60_000));
+        }
+        store.put("dead", expiringIn(1_000));
+        clock.advanceMillis(1_000);
+
+        int deleted = store.deleteExpiredKeys();
+
+        assertTrue(deleted <= 1);
+        assertTrue(store.size() >= 1_000);
+    }
+
+    @Test
+    void overwritingWithoutExpiryTakesKeyOutOfActiveExpiry() {
+        store.put("k", expiringIn(1_000));
+        store.put("k", persistent());
+        clock.advanceMillis(1_000);
+
+        assertEquals(0, store.deleteExpiredKeys());
+        assertNotNull(store.get("k"));
     }
 
     private RedisObject expiringIn(long millis) {

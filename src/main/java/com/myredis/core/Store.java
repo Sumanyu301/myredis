@@ -3,24 +3,37 @@ package com.myredis.core;
 import java.time.InstantSource;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.random.RandomGenerator;
 
 public final class Store {
 
-    private final Map<String, RedisObject> data = new HashMap<>();
-    private final InstantSource clock;
+    static final int SAMPLE_SIZE = 20;
+    static final double RESAMPLE_IF_EXPIRED_FRACTION_AT_LEAST = 0.25;
+    static final long ACTIVE_EXPIRY_TIME_BUDGET_MILLIS = 25;
 
-    public Store(InstantSource clock) {
+    private final Map<String, RedisObject> data = new HashMap<>();
+    private final ExpiringKeys expiringKeys = new ExpiringKeys();
+    private final InstantSource clock;
+    private final RandomGenerator random;
+
+    public Store(InstantSource clock, RandomGenerator random) {
         this.clock = clock;
+        this.random = random;
     }
 
     public void put(String key, RedisObject object) {
         data.put(key, object);
+        if (object.hasExpiry()) {
+            expiringKeys.add(key);
+        } else {
+            expiringKeys.remove(key);
+        }
     }
 
     public RedisObject get(String key) {
         RedisObject object = data.get(key);
         if (object != null && object.isExpiredAt(clock.millis())) {
-            data.remove(key);
+            remove(key);
             return null;
         }
         return object;
@@ -30,11 +43,39 @@ public final class Store {
         if (get(key) == null) {
             return false;
         }
-        data.remove(key);
+        remove(key);
         return true;
     }
 
     public int size() {
         return data.size();
+    }
+
+    public int deleteExpiredKeys() {
+        long deadline = clock.millis() + ACTIVE_EXPIRY_TIME_BUDGET_MILLIS;
+        int totalDeleted = 0;
+        while (expiringKeys.size() > 0) {
+            int sampled = Math.min(SAMPLE_SIZE, expiringKeys.size());
+            int deleted = 0;
+            long now = clock.millis();
+            for (int i = 0; i < sampled && expiringKeys.size() > 0; i++) {
+                String key = expiringKeys.randomKey(random);
+                if (data.get(key).isExpiredAt(now)) {
+                    remove(key);
+                    deleted++;
+                }
+            }
+            totalDeleted += deleted;
+            boolean mostlyAlive = deleted < sampled * RESAMPLE_IF_EXPIRED_FRACTION_AT_LEAST;
+            if (mostlyAlive || clock.millis() >= deadline) {
+                break;
+            }
+        }
+        return totalDeleted;
+    }
+
+    private void remove(String key) {
+        data.remove(key);
+        expiringKeys.remove(key);
     }
 }

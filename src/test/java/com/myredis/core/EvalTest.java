@@ -3,6 +3,7 @@ package com.myredis.core;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.Random;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -10,7 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 class EvalTest {
 
     private final ManualClock clock = new ManualClock();
-    private final Eval eval = new Eval(new Store(clock), clock);
+    private final Eval eval = new Eval(new Store(clock, new Random(42)), clock);
 
     @Test
     void pingWithoutArgsRepliesPong() {

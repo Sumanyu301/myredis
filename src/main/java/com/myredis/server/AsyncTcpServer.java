@@ -9,10 +9,12 @@ import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import java.util.Arrays;
 import java.util.Iterator;
+import java.util.concurrent.TimeUnit;
 
 public class AsyncTcpServer {
 
     private static final int MAX_CLIENTS = 20000;
+    private static final long ACTIVE_EXPIRY_INTERVAL_NANOS = TimeUnit.MILLISECONDS.toNanos(100);
 
     private final String host;
     private final int port;
@@ -36,8 +38,19 @@ public class AsyncTcpServer {
             System.out.println("Async server listening on " + host + ":" + port
                     + " using " + selector.getClass().getSimpleName());
 
+            long nextExpiryCycleNanos = System.nanoTime() + ACTIVE_EXPIRY_INTERVAL_NANOS;
             for (;;) {
-                selector.select();
+                long waitMillis = TimeUnit.NANOSECONDS.toMillis(nextExpiryCycleNanos - System.nanoTime());
+                if (waitMillis > 0) {
+                    selector.select(waitMillis);
+                } else {
+                    selector.selectNow();
+                }
+
+                if (System.nanoTime() - nextExpiryCycleNanos >= 0) {
+                    deleteExpiredKeys();
+                    nextExpiryCycleNanos = System.nanoTime() + ACTIVE_EXPIRY_INTERVAL_NANOS;
+                }
 
                 Iterator<SelectionKey> readyKeys = selector.selectedKeys().iterator();
                 while (readyKeys.hasNext()) {
@@ -51,6 +64,13 @@ public class AsyncTcpServer {
                     }
                 }
             }
+        }
+    }
+
+    private void deleteExpiredKeys() {
+        int deleted = handler.deleteExpiredKeys();
+        if (deleted > 0) {
+            System.out.println("Actively deleted " + deleted + " expired keys (keys left: " + handler.keyCount() + ")");
         }
     }
 

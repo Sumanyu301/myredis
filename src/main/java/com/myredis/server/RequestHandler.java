@@ -6,19 +6,24 @@ import com.myredis.core.Resp;
 import com.myredis.core.Store;
 
 import java.time.InstantSource;
+import java.util.random.RandomGenerator;
 
 final class RequestHandler {
 
     static final int MAX_READ_BYTES = 512;
 
+    private final Store store;
     private final Eval eval;
 
-    RequestHandler(Eval eval) {
+    RequestHandler(Store store, Eval eval) {
+        this.store = store;
         this.eval = eval;
     }
 
     static RequestHandler withSystemClock() {
-        return new RequestHandler(new Eval(new Store(InstantSource.system()), InstantSource.system()));
+        InstantSource clock = InstantSource.system();
+        Store store = new Store(clock, RandomGenerator.getDefault());
+        return new RequestHandler(store, new Eval(store, clock));
     }
 
     byte[] handle(byte[] request) {
@@ -28,5 +33,13 @@ final class RequestHandler {
         } catch (IllegalArgumentException e) {
             return Resp.encodeError("ERR " + e.getMessage());
         }
+    }
+
+    int deleteExpiredKeys() {
+        return store.deleteExpiredKeys();
+    }
+
+    int keyCount() {
+        return store.size();
     }
 }
