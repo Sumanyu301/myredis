@@ -22,6 +22,8 @@ public final class Eval {
             case "SET" -> evalSet(cmd.args());
             case "GET" -> evalGet(cmd.args());
             case "TTL" -> evalTtl(cmd.args());
+            case "DEL" -> evalDel(cmd.args());
+            case "EXPIRE" -> evalExpire(cmd.args());
             default -> Resp.encodeError("ERR unknown command '" + cmd.cmd() + "'");
         };
     }
@@ -52,15 +54,15 @@ public final class Eval {
             try {
                 seconds = Long.parseLong(args.get(i + 1));
             } catch (NumberFormatException e) {
-                return Resp.encodeError("ERR value is not an integer or out of range");
+                return notAnInteger();
             }
             try {
                 if (seconds <= 0) {
                     throw new ArithmeticException();
                 }
-                expiresAtMillis = Math.addExact(clock.millis(), Math.multiplyExact(seconds, 1000));
+                expiresAtMillis = deadlineAfterSeconds(seconds);
             } catch (ArithmeticException e) {
-                return Resp.encodeError("ERR invalid expire time in 'set' command");
+                return invalidExpireTime("set");
             }
         }
 
@@ -73,7 +75,7 @@ public final class Eval {
             return wrongNumberOfArguments("get");
         }
         RedisObject object = store.get(args.get(0));
-        if (object == null || object.isExpiredAt(clock.millis())) {
+        if (object == null) {
             return Resp.encodeNil();
         }
         return Resp.encode(object.value(), false);
@@ -84,18 +86,71 @@ public final class Eval {
             return wrongNumberOfArguments("ttl");
         }
         RedisObject object = store.get(args.get(0));
-        long now = clock.millis();
-        if (object == null || object.isExpiredAt(now)) {
+        if (object == null) {
             return Resp.encodeInteger(TTL_KEY_MISSING);
         }
         if (!object.hasExpiry()) {
             return Resp.encodeInteger(TTL_NO_EXPIRY);
         }
-        long remainingMillis = object.expiresAtMillis() - now;
+        long remainingMillis = object.expiresAtMillis() - clock.millis();
         return Resp.encodeInteger((remainingMillis + 500) / 1000);
+    }
+
+    private byte[] evalDel(List<String> args) {
+        if (args.isEmpty()) {
+            return wrongNumberOfArguments("del");
+        }
+        long deleted = 0;
+        for (String key : args) {
+            if (store.delete(key)) {
+                deleted++;
+            }
+        }
+        return Resp.encodeInteger(deleted);
+    }
+
+    private byte[] evalExpire(List<String> args) {
+        if (args.size() != 2) {
+            return wrongNumberOfArguments("expire");
+        }
+        String key = args.get(0);
+        long seconds;
+        try {
+            seconds = Long.parseLong(args.get(1));
+        } catch (NumberFormatException e) {
+            return notAnInteger();
+        }
+        RedisObject object = store.get(key);
+        if (object == null) {
+            return Resp.encodeInteger(0);
+        }
+        if (seconds <= 0) {
+            store.delete(key);
+            return Resp.encodeInteger(1);
+        }
+        long expiresAtMillis;
+        try {
+            expiresAtMillis = deadlineAfterSeconds(seconds);
+        } catch (ArithmeticException e) {
+            return invalidExpireTime("expire");
+        }
+        store.put(key, new RedisObject(object.value(), expiresAtMillis));
+        return Resp.encodeInteger(1);
+    }
+
+    private long deadlineAfterSeconds(long seconds) {
+        return Math.addExact(clock.millis(), Math.multiplyExact(seconds, 1000));
     }
 
     private static byte[] wrongNumberOfArguments(String command) {
         return Resp.encodeError("ERR wrong number of arguments for '" + command + "' command");
+    }
+
+    private static byte[] notAnInteger() {
+        return Resp.encodeError("ERR value is not an integer or out of range");
+    }
+
+    private static byte[] invalidExpireTime(String command) {
+        return Resp.encodeError("ERR invalid expire time in '" + command + "' command");
     }
 }

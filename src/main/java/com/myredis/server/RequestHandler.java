@@ -18,7 +18,7 @@ final class RequestHandler {
     }
 
     static RequestHandler withSystemClock() {
-        return new RequestHandler(new Eval(new Store(), InstantSource.system()));
+        return new RequestHandler(new Eval(new Store(InstantSource.system()), InstantSource.system()));
     }
 
     byte[] handle(byte[] request) {

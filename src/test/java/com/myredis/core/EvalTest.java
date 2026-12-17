@@ -2,8 +2,6 @@ package com.myredis.core;
 
 import org.junit.jupiter.api.Test;
 
-import java.time.Instant;
-import java.time.InstantSource;
 import java.util.List;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -12,7 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 class EvalTest {
 
     private final ManualClock clock = new ManualClock();
-    private final Eval eval = new Eval(new Store(), clock);
+    private final Eval eval = new Eval(new Store(clock), clock);
 
     @Test
     void pingWithoutArgsRepliesPong() {
@@ -120,26 +118,48 @@ class EvalTest {
         assertEquals("-ERR wrong number of arguments for 'ttl' command\r\n", eval("TTL", "a", "b"));
     }
 
+    @Test
+    void delRemovesKeysAndCountsOnlyExistingOnes() {
+        eval("SET", "a", "1");
+        eval("SET", "b", "2");
+        assertEquals(":2\r\n", eval("DEL", "a", "b", "missing"));
+        assertEquals("$-1\r\n", eval("GET", "a"));
+    }
+
+    @Test
+    void delWithoutKeysRepliesError() {
+        assertEquals("-ERR wrong number of arguments for 'del' command\r\n", eval("DEL"));
+    }
+
+    @Test
+    void expireSetsATimeoutOnAnExistingKey() {
+        eval("SET", "k", "v");
+        assertEquals(":1\r\n", eval("EXPIRE", "k", "5"));
+        assertEquals(":5\r\n", eval("TTL", "k"));
+        clock.advanceMillis(5_000);
+        assertEquals("$-1\r\n", eval("GET", "k"));
+    }
+
+    @Test
+    void expireOnMissingKeyRepliesZero() {
+        assertEquals(":0\r\n", eval("EXPIRE", "nope", "5"));
+    }
+
+    @Test
+    void expireWithNonPositiveSecondsDeletesTheKey() {
+        eval("SET", "k", "v");
+        assertEquals(":1\r\n", eval("EXPIRE", "k", "0"));
+        assertEquals(":-2\r\n", eval("TTL", "k"));
+    }
+
+    @Test
+    void expireRejectsBadInput() {
+        assertEquals("-ERR wrong number of arguments for 'expire' command\r\n", eval("EXPIRE", "k"));
+        assertEquals("-ERR value is not an integer or out of range\r\n", eval("EXPIRE", "k", "soon"));
+    }
+
     private String eval(String cmd, String... args) {
         return new String(eval.evalAndRespond(new RedisCmd(cmd, List.of(args))), UTF_8);
     }
 
-    private static final class ManualClock implements InstantSource {
-
-        private long nowMillis = 1_000_000;
-
-        void advanceMillis(long millis) {
-            nowMillis += millis;
-        }
-
-        @Override
-        public Instant instant() {
-            return Instant.ofEpochMilli(nowMillis);
-        }
-
-        @Override
-        public long millis() {
-            return nowMillis;
-        }
-    }
 }
