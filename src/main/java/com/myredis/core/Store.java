@@ -2,6 +2,7 @@ package com.myredis.core;
 
 import java.time.InstantSource;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.Map;
 import java.util.random.RandomGenerator;
 
@@ -15,13 +16,18 @@ public final class Store {
     private final ExpiringKeys expiringKeys = new ExpiringKeys();
     private final InstantSource clock;
     private final RandomGenerator random;
+    private final int keysLimit;
 
-    public Store(InstantSource clock, RandomGenerator random) {
+    public Store(InstantSource clock, RandomGenerator random, int keysLimit) {
         this.clock = clock;
         this.random = random;
+        this.keysLimit = keysLimit;
     }
 
     public void put(String key, RedisObject object) {
+        if (!data.containsKey(key) && data.size() >= keysLimit) {
+            evictFirst();
+        }
         data.put(key, object);
         if (object.hasExpiry()) {
             expiringKeys.add(key);
@@ -72,6 +78,13 @@ public final class Store {
             }
         }
         return totalDeleted;
+    }
+
+    private void evictFirst() {
+        Iterator<String> keys = data.keySet().iterator();
+        if (keys.hasNext()) {
+            remove(keys.next());
+        }
     }
 
     private void remove(String key) {

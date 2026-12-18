@@ -13,7 +13,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class StoreTest {
 
     private final ManualClock clock = new ManualClock();
-    private final Store store = new Store(clock, new Random(42));
+    private final Store store = new Store(clock, new Random(42), Integer.MAX_VALUE);
 
     @Test
     void readingAnExpiredKeyRemovesItFromMemory() {
@@ -109,6 +109,42 @@ class StoreTest {
 
         assertEquals(0, store.deleteExpiredKeys());
         assertNotNull(store.get("k"));
+    }
+
+    @Test
+    void addingAKeyPastTheLimitEvictsOneExistingKey() {
+        Store limited = new Store(clock, new Random(42), 3);
+        limited.put("a", persistent());
+        limited.put("b", persistent());
+        limited.put("c", persistent());
+
+        limited.put("d", persistent());
+
+        assertEquals(3, limited.size());
+        assertNotNull(limited.get("d"));
+    }
+
+    @Test
+    void overwritingAnExistingKeyAtTheLimitEvictsNothing() {
+        Store limited = new Store(clock, new Random(42), 2);
+        limited.put("a", persistent());
+        limited.put("b", persistent());
+
+        limited.put("a", persistent());
+
+        assertNotNull(limited.get("a"));
+        assertNotNull(limited.get("b"));
+    }
+
+    @Test
+    void evictedKeyWithExpiryLeavesActiveExpiryToo() {
+        Store limited = new Store(clock, new Random(42), 1);
+        limited.put("old", expiringIn(1_000));
+        limited.put("new", persistent());
+        clock.advanceMillis(1_000);
+
+        assertEquals(0, limited.deleteExpiredKeys());
+        assertEquals(1, limited.size());
     }
 
     private RedisObject expiringIn(long millis) {

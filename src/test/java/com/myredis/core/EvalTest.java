@@ -11,7 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 class EvalTest {
 
     private final ManualClock clock = new ManualClock();
-    private final Eval eval = new Eval(new Store(clock, new Random(42)), clock);
+    private final Eval eval = new Eval(new Store(clock, new Random(42), Integer.MAX_VALUE), clock);
 
     @Test
     void pingWithoutArgsRepliesPong() {

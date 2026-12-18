@@ -1,5 +1,6 @@
 package com.myredis.server;
 
+import com.myredis.config.Config;
 import com.myredis.core.Eval;
 import com.myredis.core.RedisCmd;
 import com.myredis.core.Resp;
@@ -22,7 +23,7 @@ final class RequestHandler {
 
     static RequestHandler withSystemClock() {
         InstantSource clock = InstantSource.system();
-        Store store = new Store(clock, RandomGenerator.getDefault());
+        Store store = new Store(clock, RandomGenerator.getDefault(), Config.KEYS_LIMIT);
         return new RequestHandler(store, new Eval(store, clock));
     }
 
