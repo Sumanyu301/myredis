@@ -6,7 +6,6 @@ import java.io.OutputStream;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
-import java.util.Arrays;
 
 public class SyncTcpServer {
 
@@ -40,10 +39,16 @@ public class SyncTcpServer {
     private void serve(Socket client) throws IOException {
         InputStream in = client.getInputStream();
         OutputStream out = client.getOutputStream();
-        byte[] buffer = new byte[RequestHandler.MAX_READ_BYTES];
+        byte[] chunk = new byte[RequestHandler.READ_CHUNK_BYTES];
+        QueryBuffer pending = new QueryBuffer();
 
-        for (int n = in.read(buffer); n != -1; n = in.read(buffer)) {
-            out.write(handler.handle(Arrays.copyOf(buffer, n)));
+        for (int n = in.read(chunk); n != -1; n = in.read(chunk)) {
+            pending.append(chunk, n);
+            if (pending.size() > RequestHandler.MAX_QUERY_BUFFER_BYTES) {
+                out.write(RequestHandler.queryBufferLimitReply());
+                return;
+            }
+            out.write(handler.handle(pending));
         }
     }
 }

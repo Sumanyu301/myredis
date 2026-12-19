@@ -8,6 +8,7 @@ import java.util.List;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
@@ -63,6 +64,18 @@ class RespTest {
     @ValueSource(strings = {"", "+OK", "$5\r\nhel", "?what\r\n"})
     void rejectsEmptyIncompleteOrUnknownInput(String input) {
         assertThrows(IllegalArgumentException.class, () -> decode(input));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "+OK", "+OK\r", "$5\r\nhel", "*2\r\n$4\r\nPING\r\n", "*1\r\n$4"})
+    void truncatedInputIsReportedAsIncomplete(String input) {
+        assertThrows(Resp.IncompleteException.class, () -> decode(input));
+    }
+
+    @Test
+    void unknownTypeIsNotMistakenForIncompleteInput() {
+        IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> decode("?what\r\n"));
+        assertFalse(e instanceof Resp.IncompleteException);
     }
 
     @Test

@@ -6,12 +6,14 @@ import com.myredis.core.RedisCmd;
 import com.myredis.core.Resp;
 import com.myredis.core.Store;
 
+import java.io.ByteArrayOutputStream;
 import java.time.InstantSource;
 import java.util.random.RandomGenerator;
 
 final class RequestHandler {
 
-    static final int MAX_READ_BYTES = 512;
+    static final int READ_CHUNK_BYTES = 512;
+    static final int MAX_QUERY_BUFFER_BYTES = 16 * 1024 * 1024;
 
     private final Store store;
     private final Eval eval;
@@ -27,13 +29,38 @@ final class RequestHandler {
         return new RequestHandler(store, new Eval(store, clock));
     }
 
-    byte[] handle(byte[] request) {
+    byte[] handle(QueryBuffer buffer) {
+        ByteArrayOutputStream replies = new ByteArrayOutputStream();
+        byte[] data = buffer.bytes();
+        int consumed = 0;
+        while (consumed < data.length) {
+            Resp.Decoded decoded;
+            try {
+                decoded = Resp.decodeOne(data, consumed);
+            } catch (Resp.IncompleteException e) {
+                break;
+            } catch (IllegalArgumentException e) {
+                replies.writeBytes(Resp.encodeError("ERR Protocol error: " + e.getMessage()));
+                consumed = data.length;
+                break;
+            }
+            consumed += decoded.delta();
+            replies.writeBytes(execute(decoded.value()));
+        }
+        buffer.discard(consumed);
+        return replies.toByteArray();
+    }
+
+    private byte[] execute(Object value) {
         try {
-            RedisCmd cmd = RedisCmd.fromTokens(Resp.decodeArrayString(request));
-            return eval.evalAndRespond(cmd);
+            return eval.evalAndRespond(RedisCmd.fromTokens(Resp.toArrayString(value)));
         } catch (IllegalArgumentException e) {
             return Resp.encodeError("ERR " + e.getMessage());
         }
+    }
+
+    static byte[] queryBufferLimitReply() {
+        return Resp.encodeError("ERR Protocol error: query buffer limit exceeded");
     }
 
     int deleteExpiredKeys() {

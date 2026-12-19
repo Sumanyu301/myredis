@@ -9,6 +9,12 @@ public final class Resp {
 
     public record Decoded(Object value, int delta) {}
 
+    public static final class IncompleteException extends IllegalArgumentException {
+        IncompleteException(String message) {
+            super(message);
+        }
+    }
+
     private Resp() {}
 
     public static Object decode(byte[] data) {
@@ -16,7 +22,11 @@ public final class Resp {
     }
 
     public static List<String> decodeArrayString(byte[] data) {
-        if (!(decode(data) instanceof List<?> items)) {
+        return toArrayString(decode(data));
+    }
+
+    public static List<String> toArrayString(Object value) {
+        if (!(value instanceof List<?> items)) {
             throw new IllegalArgumentException("expected an array");
         }
         List<String> tokens = new ArrayList<>(items.size());
@@ -50,7 +60,7 @@ public final class Resp {
 
     public static Decoded decodeOne(byte[] data, int start) {
         if (start >= data.length) {
-            throw new IllegalArgumentException("no data");
+            throw new IncompleteException("no data");
         }
         return switch (data[start]) {
             case '+' -> readSimpleString(data, start);
@@ -68,7 +78,7 @@ public final class Resp {
             pos++;
         }
         if (pos + 1 >= data.length) {
-            throw new IllegalArgumentException("incomplete line");
+            throw new IncompleteException("incomplete line");
         }
         String value = new String(data, start + 1, pos - start - 1, UTF_8);
         return new Decoded(value, pos + 2 - start);
@@ -91,7 +101,7 @@ public final class Resp {
         }
         int pos = start + header.delta();
         if (pos + length + 2 > data.length) {
-            throw new IllegalArgumentException("incomplete bulk string");
+            throw new IncompleteException("incomplete bulk string");
         }
         String value = new String(data, pos, length, UTF_8);
         return new Decoded(value, pos + length + 2 - start);

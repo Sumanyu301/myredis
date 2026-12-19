@@ -8,22 +8,59 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class RequestHandlerTest {
 
+    private final RequestHandler handler = RequestHandler.withSystemClock();
+    private final QueryBuffer buffer = new QueryBuffer();
+
     @Test
     void lowercasePingFromClientRepliesPong() {
-        assertEquals("+PONG\r\n", handle("*1\r\n$4\r\nping\r\n"));
+        assertEquals("+PONG\r\n", receive("*1\r\n$4\r\nping\r\n"));
     }
 
     @Test
-    void garbageInputRepliesErrorInsteadOfCrashing() {
-        assertTrue(handle("hello\r\n").startsWith("-ERR "));
+    void garbageInputRepliesProtocolErrorAndDropsTheBuffer() {
+        assertTrue(receive("hello\r\n").startsWith("-ERR Protocol error: "));
+        assertEquals(0, buffer.size());
     }
 
     @Test
     void emptyArrayRepliesError() {
-        assertEquals("-ERR empty command\r\n", handle("*0\r\n"));
+        assertEquals("-ERR empty command\r\n", receive("*0\r\n"));
     }
 
-    private static String handle(String request) {
-        return new String(RequestHandler.withSystemClock().handle(request.getBytes(UTF_8)), UTF_8);
+    @Test
+    void pipelinedCommandsAreAllAnsweredInOrder() {
+        String pipeline = "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n"
+                + "*2\r\n$3\r\nGET\r\n$1\r\nk\r\n"
+                + "*1\r\n$4\r\nPING\r\n";
+
+        assertEquals("+OK\r\n$1\r\nv\r\n+PONG\r\n", receive(pipeline));
+        assertEquals(0, buffer.size());
+    }
+
+    @Test
+    void commandSplitAcrossReadsWaitsForTheRest() {
+        assertEquals("", receive("*2\r\n$4\r\nPI"));
+        assertEquals(10, buffer.size());
+
+        assertEquals("$2\r\nhi\r\n", receive("NG\r\n$2\r\nhi\r\n"));
+        assertEquals(0, buffer.size());
+    }
+
+    @Test
+    void completeCommandIsAnsweredWhileTrailingPartialOneIsKept() {
+        assertEquals("+PONG\r\n", receive("*1\r\n$4\r\nPING\r\n*1\r\n$4\r\nPI"));
+
+        assertEquals("+PONG\r\n", receive("NG\r\n"));
+    }
+
+    @Test
+    void oneBadCommandDoesNotStopTheRestOfThePipeline() {
+        assertEquals("-ERR empty command\r\n+PONG\r\n", receive("*0\r\n*1\r\n$4\r\nPING\r\n"));
+    }
+
+    private String receive(String chunk) {
+        byte[] bytes = chunk.getBytes(UTF_8);
+        buffer.append(bytes, bytes.length);
+        return new String(handler.handle(buffer), UTF_8);
     }
 }
