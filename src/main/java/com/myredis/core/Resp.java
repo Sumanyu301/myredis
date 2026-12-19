@@ -3,7 +3,7 @@ package com.myredis.core;
 import java.util.ArrayList;
 import java.util.List;
 
-import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.nio.charset.StandardCharsets.ISO_8859_1;
 
 public final class Resp {
 
@@ -42,20 +42,20 @@ public final class Resp {
     public static byte[] encode(String value, boolean isSimple) {
         String encoded = isSimple
                 ? "+" + value + "\r\n"
-                : "$" + value.getBytes(UTF_8).length + "\r\n" + value + "\r\n";
-        return encoded.getBytes(UTF_8);
+                : "$" + value.getBytes(ISO_8859_1).length + "\r\n" + value + "\r\n";
+        return encoded.getBytes(ISO_8859_1);
     }
 
     public static byte[] encodeError(String message) {
-        return ("-" + message + "\r\n").getBytes(UTF_8);
+        return ("-" + message + "\r\n").getBytes(ISO_8859_1);
     }
 
     public static byte[] encodeInteger(long value) {
-        return (":" + value + "\r\n").getBytes(UTF_8);
+        return (":" + value + "\r\n").getBytes(ISO_8859_1);
     }
 
     public static byte[] encodeNil() {
-        return "$-1\r\n".getBytes(UTF_8);
+        return "$-1\r\n".getBytes(ISO_8859_1);
     }
 
     public static Decoded decodeOne(byte[] data, int start) {
@@ -80,7 +80,7 @@ public final class Resp {
         if (pos + 1 >= data.length) {
             throw new IncompleteException("incomplete line");
         }
-        String value = new String(data, start + 1, pos - start - 1, UTF_8);
+        String value = new String(data, start + 1, pos - start - 1, ISO_8859_1);
         return new Decoded(value, pos + 2 - start);
     }
 
@@ -103,7 +103,7 @@ public final class Resp {
         if (pos + length + 2 > data.length) {
             throw new IncompleteException("incomplete bulk string");
         }
-        String value = new String(data, pos, length, UTF_8);
+        String value = new String(data, pos, length, ISO_8859_1);
         return new Decoded(value, pos + length + 2 - start);
     }
 

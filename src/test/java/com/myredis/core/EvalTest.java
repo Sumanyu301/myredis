@@ -34,6 +34,12 @@ class EvalTest {
     }
 
     @Test
+    void echoRepliesWithItsArgument() {
+        assertEquals("$5\r\nhello\r\n", eval("ECHO", "hello"));
+        assertEquals("-ERR wrong number of arguments for 'echo' command\r\n", eval("ECHO"));
+    }
+
+    @Test
     void setThenGetReturnsValue() {
         assertEquals("+OK\r\n", eval("SET", "k", "hello"));
         assertEquals("$5\r\nhello\r\n", eval("GET", "k"));

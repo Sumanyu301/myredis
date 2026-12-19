@@ -58,6 +58,11 @@ class RequestHandlerTest {
         assertEquals("-ERR empty command\r\n+PONG\r\n", receive("*0\r\n*1\r\n$4\r\nPING\r\n"));
     }
 
+    @Test
+    void blankLinesBetweenCommandsAreSkipped() {
+        assertEquals("+PONG\r\n+PONG\r\n", receive("\r\n*1\r\n$4\r\nPING\r\n\r\n*1\r\n$4\r\nPING\r\n"));
+    }
+
     private String receive(String chunk) {
         byte[] bytes = chunk.getBytes(UTF_8);
         buffer.append(bytes, bytes.length);

@@ -7,6 +7,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.util.List;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -95,9 +96,22 @@ class RespTest {
     }
 
     @Test
-    void encodesBulkStringWithByteLength() {
+    void encodesBulkStringWithByteLengthOfTheOriginalBytes() {
         assertEquals("$5\r\nhello\r\n", new String(Resp.encode("hello", false), UTF_8));
-        assertEquals("$6\r\nnaïve\r\n", new String(Resp.encode("naïve", false), UTF_8));
+        byte[] utf8Request = "$6\r\nnaïve\r\n".getBytes(UTF_8);
+        assertArrayEquals(utf8Request, Resp.encode((String) Resp.decode(utf8Request), false));
+    }
+
+    @Test
+    void bulkStringsRoundTripArbitraryBytesUnchanged() {
+        byte[] binary = {(byte) 0xFF, 0x00, (byte) 0xC3, 0x28, (byte) 0x80};
+        byte[] request = new byte[4 + binary.length + 2];
+        System.arraycopy("$5\r\n".getBytes(UTF_8), 0, request, 0, 4);
+        System.arraycopy(binary, 0, request, 4, binary.length);
+        request[request.length - 2] = '\r';
+        request[request.length - 1] = '\n';
+
+        assertArrayEquals(request, Resp.encode((String) Resp.decode(request), false));
     }
 
     @Test

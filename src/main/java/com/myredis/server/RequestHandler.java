@@ -34,6 +34,10 @@ final class RequestHandler {
         byte[] data = buffer.bytes();
         int consumed = 0;
         while (consumed < data.length) {
+            if (data[consumed] == '\r' || data[consumed] == '\n') {
+                consumed++;
+                continue;
+            }
             Resp.Decoded decoded;
             try {
                 decoded = Resp.decodeOne(data, consumed);

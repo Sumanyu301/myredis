@@ -19,6 +19,7 @@ public final class Eval {
     public byte[] evalAndRespond(RedisCmd cmd) {
         return switch (cmd.cmd()) {
             case "PING" -> evalPing(cmd.args());
+            case "ECHO" -> evalEcho(cmd.args());
             case "SET" -> evalSet(cmd.args());
             case "GET" -> evalGet(cmd.args());
             case "TTL" -> evalTtl(cmd.args());
@@ -34,6 +35,13 @@ public final class Eval {
         }
         if (args.isEmpty()) {
             return Resp.encode("PONG", true);
+        }
+        return Resp.encode(args.get(0), false);
+    }
+
+    private byte[] evalEcho(List<String> args) {
+        if (args.size() != 1) {
+            return wrongNumberOfArguments("echo");
         }
         return Resp.encode(args.get(0), false);
     }
