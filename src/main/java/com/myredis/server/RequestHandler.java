@@ -1,12 +1,15 @@
 package com.myredis.server;
 
 import com.myredis.config.Config;
+import com.myredis.core.Aof;
 import com.myredis.core.Eval;
 import com.myredis.core.RedisCmd;
 import com.myredis.core.Resp;
 import com.myredis.core.Store;
 
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.nio.file.Path;
 import java.time.InstantSource;
 import java.util.random.RandomGenerator;
 
@@ -17,16 +20,19 @@ final class RequestHandler {
 
     private final Store store;
     private final Eval eval;
+    private final Aof aof;
 
-    RequestHandler(Store store, Eval eval) {
+    RequestHandler(Store store, Eval eval, Aof aof) {
         this.store = store;
         this.eval = eval;
+        this.aof = aof;
     }
 
     static RequestHandler withSystemClock() {
         InstantSource clock = InstantSource.system();
         Store store = new Store(clock, RandomGenerator.getDefault(), Config.KEYS_LIMIT);
-        return new RequestHandler(store, new Eval(store, clock));
+        Aof aof = new Aof(Path.of(Config.AOF_FILE));
+        return new RequestHandler(store, new Eval(store, clock, aof), aof);
     }
 
     byte[] handle(QueryBuffer buffer) {
@@ -53,6 +59,14 @@ final class RequestHandler {
         }
         buffer.discard(consumed);
         return replies.toByteArray();
+    }
+
+    int replayAof() throws IOException {
+        QueryBuffer saved = new QueryBuffer();
+        byte[] bytes = aof.read();
+        saved.append(bytes, bytes.length);
+        handle(saved);
+        return store.size();
     }
 
     private byte[] execute(Object value) {

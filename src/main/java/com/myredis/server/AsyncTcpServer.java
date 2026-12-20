@@ -1,5 +1,6 @@
 package com.myredis.server;
 
+import com.myredis.config.Config;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.nio.ByteBuffer;
@@ -27,6 +28,7 @@ public class AsyncTcpServer {
     }
 
     public void run() throws IOException {
+        System.out.println("Loaded " + handler.replayAof() + " keys from " + Config.AOF_FILE);
         // Selector watches many channels and reports which are ready. It is Java's cross-platform wrapper over the OS
         // readiness API (kqueue on macOS, epoll on Linux, wepoll on Windows), so this code runs unchanged on each.
         try (Selector selector = Selector.open();

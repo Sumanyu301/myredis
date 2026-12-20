@@ -1,5 +1,7 @@
 package com.myredis.server;
 
+import com.myredis.config.Config;
+
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -20,6 +22,7 @@ public class SyncTcpServer {
     }
 
     public void run() throws IOException {
+        System.out.println("Loaded " + handler.replayAof() + " keys from " + Config.AOF_FILE);
         try (ServerSocket serverSocket = new ServerSocket(port, 50, InetAddress.getByName(host))) {
             System.out.println("Sync server listening on " + host + ":" + port);
 

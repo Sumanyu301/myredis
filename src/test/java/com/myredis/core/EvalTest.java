@@ -1,7 +1,9 @@
 package com.myredis.core;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Random;
 
@@ -10,8 +12,11 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 
 class EvalTest {
 
+    @TempDir
+    static Path aofDir;
+
     private final ManualClock clock = new ManualClock();
-    private final Eval eval = new Eval(new Store(clock, new Random(42), Integer.MAX_VALUE), clock);
+    private final Eval eval = new Eval(new Store(clock, new Random(42), Integer.MAX_VALUE), clock, new Aof(aofDir.resolve("eval.aof")));
 
     @Test
     void pingWithoutArgsRepliesPong() {
@@ -163,6 +168,21 @@ class EvalTest {
     void expireRejectsBadInput() {
         assertEquals("-ERR wrong number of arguments for 'expire' command\r\n", eval("EXPIRE", "k"));
         assertEquals("-ERR value is not an integer or out of range\r\n", eval("EXPIRE", "k", "soon"));
+    }
+
+    @Test
+    void setWithPxatExpiresAtThatAbsoluteMillisecond() {
+        assertEquals("+OK\r\n", eval("SET", "k", "v", "PXAT", Long.toString(clock.millis() + 3_000)));
+        assertEquals(":3\r\n", eval("TTL", "k"));
+
+        clock.advanceMillis(3_000);
+        assertEquals("$-1\r\n", eval("GET", "k"));
+    }
+
+    @Test
+    void bgRewriteAofRepliesOk() {
+        eval("SET", "k", "v");
+        assertEquals("+OK\r\n", eval("BGREWRITEAOF"));
     }
 
     private String eval(String cmd, String... args) {

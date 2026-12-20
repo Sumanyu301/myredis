@@ -1,7 +1,9 @@
 package com.myredis.core;
 
+import java.io.IOException;
 import java.time.InstantSource;
 import java.util.List;
+import java.util.Locale;
 
 public final class Eval {
 
@@ -10,10 +12,12 @@ public final class Eval {
 
     private final Store store;
     private final InstantSource clock;
+    private final Aof aof;
 
-    public Eval(Store store, InstantSource clock) {
+    public Eval(Store store, InstantSource clock, Aof aof) {
         this.store = store;
         this.clock = clock;
+        this.aof = aof;
     }
 
     public byte[] evalAndRespond(RedisCmd cmd) {
@@ -25,6 +29,7 @@ public final class Eval {
             case "TTL" -> evalTtl(cmd.args());
             case "DEL" -> evalDel(cmd.args());
             case "EXPIRE" -> evalExpire(cmd.args());
+            case "BGREWRITEAOF" -> evalBgRewriteAof();
             default -> Resp.encodeError("ERR unknown command '" + cmd.cmd() + "'");
         };
     }
@@ -55,20 +60,21 @@ public final class Eval {
         long expiresAtMillis = RedisObject.NO_EXPIRY;
 
         for (int i = 2; i < args.size(); i += 2) {
-            if (!args.get(i).equalsIgnoreCase("EX") || i + 1 >= args.size()) {
+            String option = args.get(i).toUpperCase(Locale.ROOT);
+            if (!(option.equals("EX") || option.equals("PXAT")) || i + 1 >= args.size()) {
                 return Resp.encodeError("ERR syntax error");
             }
-            long seconds;
+            long amount;
             try {
-                seconds = Long.parseLong(args.get(i + 1));
+                amount = Long.parseLong(args.get(i + 1));
             } catch (NumberFormatException e) {
                 return notAnInteger();
             }
             try {
-                if (seconds <= 0) {
+                if (amount <= 0) {
                     throw new ArithmeticException();
                 }
-                expiresAtMillis = deadlineAfterSeconds(seconds);
+                expiresAtMillis = option.equals("EX") ? deadlineAfterSeconds(amount) : amount;
             } catch (ArithmeticException e) {
                 return invalidExpireTime("set");
             }
@@ -144,6 +150,15 @@ public final class Eval {
         }
         store.put(key, new RedisObject(object.value(), expiresAtMillis));
         return Resp.encodeInteger(1);
+    }
+
+    private byte[] evalBgRewriteAof() {
+        try {
+            aof.rewrite(store);
+            return Resp.encode("OK", true);
+        } catch (IOException e) {
+            return Resp.encodeError("ERR AOF rewrite failed: " + e.getMessage());
+        }
     }
 
     private long deadlineAfterSeconds(long seconds) {

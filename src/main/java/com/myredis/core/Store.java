@@ -4,6 +4,7 @@ import java.time.InstantSource;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.Map;
+import java.util.function.BiConsumer;
 import java.util.random.RandomGenerator;
 
 public final class Store {
@@ -55,6 +56,15 @@ public final class Store {
 
     public int size() {
         return data.size();
+    }
+
+    public void forEachLive(BiConsumer<String, RedisObject> action) {
+        long now = clock.millis();
+        data.forEach((key, object) -> {
+            if (!object.isExpiredAt(now)) {
+                action.accept(key, object);
+            }
+        });
     }
 
     public int deleteExpiredKeys() {

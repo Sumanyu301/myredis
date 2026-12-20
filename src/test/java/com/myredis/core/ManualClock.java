@@ -3,11 +3,11 @@ package com.myredis.core;
 import java.time.Instant;
 import java.time.InstantSource;
 
-final class ManualClock implements InstantSource {
+public final class ManualClock implements InstantSource {
 
     private long nowMillis = 1_000_000;
 
-    void advanceMillis(long millis) {
+    public void advanceMillis(long millis) {
         nowMillis += millis;
     }
 

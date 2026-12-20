@@ -1,5 +1,6 @@
 package com.myredis.core;
 
+import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -44,6 +45,15 @@ public final class Resp {
                 ? "+" + value + "\r\n"
                 : "$" + value.getBytes(ISO_8859_1).length + "\r\n" + value + "\r\n";
         return encoded.getBytes(ISO_8859_1);
+    }
+
+    public static byte[] encodeArray(List<String> values) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.writeBytes(("*" + values.size() + "\r\n").getBytes(ISO_8859_1));
+        for (String value : values) {
+            out.writeBytes(encode(value, false));
+        }
+        return out.toByteArray();
     }
 
     public static byte[] encodeError(String message) {
