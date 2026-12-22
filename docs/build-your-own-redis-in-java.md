@@ -1,6 +1,6 @@
 # Build Your Own Redis in Java
 
-Last updated: 2026-12-19
+Last updated: 2026-12-22
 
 ## Introduction
 
@@ -21,7 +21,7 @@ Each lesson has the same shape:
 | Package | Classes | Job |
 | --- | --- | --- |
 | `config` | `Config` | Host, port 7379, key limit, AOF file name |
-| `core` | `Resp`, `RedisCmd`, `Eval`, `Store`, `RedisObject`, `ExpiringKeys`, `Aof` | Protocol, commands, data and expiry |
+| `core` | `Resp`, `RedisCmd`, `Eval`, `Store`, `RedisObject`, `ExpiringKeys`, `Aof`, `TypeEncoding` | Protocol, commands, data and expiry |
 | `server` | `SyncTcpServer`, `AsyncTcpServer`, `RequestHandler`, `QueryBuffer` | Networking, the event loop, pipelining |
 
 ## Lesson 1: Project setup
@@ -419,7 +419,85 @@ So loading it reuses everything we already have: `RequestHandler.replayAof()` pu
 - **It isn't really "BG" (background).** The rewrite runs on the event loop and blocks every client while it writes. Real Redis calls `fork()`: the child process gets a copy-on-write snapshot of memory and writes it while the parent keeps serving clients. Java can't fork the JVM, so a fair version would snapshot the data and write it on another thread.
 - **No per-command appends.** Real AOF appends every write command as it happens, with an `appendfsync` setting (`always`, `everysec`, `no`) choosing how often to sync to disk. Ours only snapshots when asked, so anything written after the last rewrite is lost in a crash.
 
-**Status:** implemented and tested (78 tests, plus a live restart check), not committed yet.
+**Status:** done. 78 tests, plus a live restart check.
+
+## Lesson 13: Object encodings and INCR
+
+To a client, every value we store is just a string. Inside, Redis keeps two separate facts about each value: its **type** (what the user sees: string, list, hash...) and its **encoding** (how the bytes are actually laid out in memory). The same type can be stored in different ways, and Redis picks the cheapest one that fits. `INCR` is the first command that cares.
+
+### Type vs encoding
+
+| Encoding | Used when | What Redis saves |
+| --- | --- | --- |
+| `int` | The value is a whole number that fits in 64 bits, written the normal way (`42`, `-7`) | Stores the number itself inside the object header, with no separate string. `INCR` can just add 1 |
+| `embstr` | Short text, 44 bytes or less | One memory allocation that holds both the object header and the text, side by side |
+| `raw` | Anything longer | Two allocations: the header, plus a pointer to a separate string buffer |
+
+You can check any key with `OBJECT ENCODING key`:
+
+```text
+> SET n 10          > SET name naive      > SET bio <50 x's>
+> OBJECT ENCODING n > OBJECT ENCODING name > OBJECT ENCODING bio
+int                 embstr                 raw
+```
+
+### Why 44 bytes?
+
+Redis's memory allocator (jemalloc) hands out memory in size classes, and 64 bytes is one of them. A Redis object header is 16 bytes, the small string header is 3 bytes, and the string ends with a 1-byte `\0`. 16 + 3 + 1 = 20, and 64 − 20 = **44**. So a string of 44 bytes or less fits header and text into a single 64-byte block: one allocation, one cache line, one free.
+
+### Packing two facts into one byte
+
+Redis stores type and encoding as two 4-bit fields of the object header. DiceDB copies that idea with one `uint8`: the type sits in the top 4 bits, and the encoding in the bottom 4. We do the same in `TypeEncoding`:
+
+```java
+public static byte pack(int type, int encoding) {
+    return (byte) (type | encoding);
+}
+
+public static int encoding(byte typeEncoding) {
+    return typeEncoding & 0b0000_1111;
+}
+```
+
+`RedisObject` gained a third field, `byte typeEncoding`. Its old two-argument constructor still works and works the encoding out from the value, so `SET`, `EXPIRE` and AOF replay all pick the right encoding without changes.
+
+### Deciding the encoding
+
+```java
+public static byte forString(String value) {
+    if (isCanonicalLong(value)) {
+        return pack(TYPE_STRING, ENCODING_INT);
+    }
+    if (value.length() <= EMBSTR_MAX_BYTES) {
+        return pack(TYPE_STRING, ENCODING_EMBSTR);
+    }
+    return pack(TYPE_STRING, ENCODING_RAW);
+}
+```
+
+`value.length()` really is the byte count here, because of Lesson 11: every char we store is exactly one Latin-1 byte.
+
+### Gotcha: "looks like a number" isn't enough
+
+Java's `Long.parseLong` happily accepts `"007"` and `"+5"`. Real Redis doesn't treat those as integers, because turning them back into text gives `"7"` and `"5"`: the user would get different bytes back. So a value only gets `int` if it **round-trips**: `Long.toString(Long.parseLong(v)).equals(v)`. That's why `INCR` on `007` fails in Redis, and in ours.
+
+### INCR
+
+| Request | Reply |
+| --- | --- |
+| `INCR counter` (holds `41`) | `:42` |
+| `INCR fresh` (missing) | `:1`; a missing key counts as `0` |
+| `INCR name` (holds `hello`) | `-ERR value is not an integer or out of range` |
+| `INCR max` (holds 2⁶³−1) | `-ERR increment or decrement would overflow` |
+
+- **The encoding is the check.** `INCR` doesn't parse the value to find out if it's a number. It looks at the encoding: not `int`, not allowed.
+- **Overflow is caught** with `Math.incrementExact`, the same trick as the expiry maths in Lesson 6.
+- **The expiry is kept.** `INCR` writes a new `RedisObject` with the same deadline, so a counter with a TTL keeps counting down. Real Redis does the same.
+- **Atomic for free.** Because of the single-threaded event loop (Lesson 5), two clients running `INCR` at the same moment can never both read 41 and both write 42. This is why people use Redis for counters and rate limiters.
+
+### Honest gap
+
+We only *label* the encoding. The value is still a Java `String` in every case, so we don't get Redis's memory savings yet. The label is what matters for behaviour (`INCR`, `OBJECT ENCODING`), and it sets us up to store real `long`s later.
 
 ## Coming next
 
@@ -427,7 +505,6 @@ The next lessons follow DiceDB's commit order. Each one gets written up here onc
 
 | Next lesson | DiceDB commit | The idea |
 | --- | --- | --- |
-| Object encodings and INCR | 9acc214 | **Type** is what the user sees (string). **Encoding** is how it's stored inside: `int` for number-like values, `embstr` for short text (44 bytes or less, kept in one block of memory with the object header), `raw` for long text. `INCR` only works on `int`. You can check one with `OBJECT ENCODING key` |
 | INFO and allkeys-random | 38f156a | Report key counts, and evict a random key instead of "first" |
 | Approximated LRU | a37c5f2 | Evict the least recently used key from a small random sample, the way Redis does it, instead of keeping a full LRU list |
 | Graceful shutdown | 0b848b8 | Catch Ctrl+C (SIGINT/SIGTERM), finish the current command, save, then exit |
@@ -439,6 +516,10 @@ Every choice where we did something different from DiceDB, or picked between rea
 
 | Lesson | Decision | Why | DiceDB / Redis does |
 | --- | --- | --- | --- |
+| 13 | An integer must round-trip exactly to get `int` | `007` and `+5` would come back as different bytes | Same as Redis (`string2ll`). DiceDB: Go's `ParseInt` accepts `+5` |
+| 13 | `INCR` on a non-number gives Redis's own error text | Clients match on it | DiceDB: "operation not permitted on this encoding" |
+| 13 | `INCR` checks for overflow | 2⁶³−1 + 1 must not wrap to a negative | DiceDB: wraps around silently |
+| 13 | Added `OBJECT ENCODING` | Lets you see the encoding from `redis-cli` | DiceDB: not in this commit |
 | 12 | AOF saves expiry as `PXAT <absolute ms>` | A restart must not reset a key's countdown | DiceDB: expiry not saved (TODO). Redis: rewrites as absolute `PEXPIREAT` |
 | 12 | Write to a `.tmp` file, fsync, then atomic rename | A crash can't leave a half-written AOF | DiceDB: writes into the live file. Redis: temp file + rename |
 | 12 | Replay the AOF at startup through `handle()` | Reuses the decoder and commands; data really survives restarts | DiceDB: this commit only writes |

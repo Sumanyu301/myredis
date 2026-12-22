@@ -30,6 +30,8 @@ public final class Eval {
             case "DEL" -> evalDel(cmd.args());
             case "EXPIRE" -> evalExpire(cmd.args());
             case "BGREWRITEAOF" -> evalBgRewriteAof();
+            case "INCR" -> evalIncr(cmd.args());
+            case "OBJECT" -> evalObject(cmd.args());
             default -> Resp.encodeError("ERR unknown command '" + cmd.cmd() + "'");
         };
     }
@@ -159,6 +161,49 @@ public final class Eval {
         } catch (IOException e) {
             return Resp.encodeError("ERR AOF rewrite failed: " + e.getMessage());
         }
+    }
+
+    private byte[] evalIncr(List<String> args) {
+        if (args.size() != 1) {
+            return wrongNumberOfArguments("incr");
+        }
+        String key = args.get(0);
+        RedisObject object = store.get(key);
+        if (object == null) {
+            object = new RedisObject("0", RedisObject.NO_EXPIRY);
+        }
+        if (object.type() != TypeEncoding.TYPE_STRING) {
+            return Resp.encodeError("WRONGTYPE Operation against a key holding the wrong kind of value");
+        }
+        if (object.encoding() != TypeEncoding.ENCODING_INT) {
+            return notAnInteger();
+        }
+        long incremented;
+        try {
+            incremented = Math.incrementExact(Long.parseLong(object.value()));
+        } catch (ArithmeticException e) {
+            return Resp.encodeError("ERR increment or decrement would overflow");
+        }
+        store.put(key, new RedisObject(Long.toString(incremented), object.expiresAtMillis()));
+        return Resp.encodeInteger(incremented);
+    }
+
+    private byte[] evalObject(List<String> args) {
+        if (args.isEmpty()) {
+            return wrongNumberOfArguments("object");
+        }
+        String subcommand = args.get(0).toUpperCase(Locale.ROOT);
+        if (!subcommand.equals("ENCODING")) {
+            return Resp.encodeError("ERR unknown subcommand '" + args.get(0) + "'. Try OBJECT HELP.");
+        }
+        if (args.size() != 2) {
+            return wrongNumberOfArguments("object|encoding");
+        }
+        RedisObject object = store.get(args.get(1));
+        if (object == null) {
+            return Resp.encodeNil();
+        }
+        return Resp.encode(TypeEncoding.encodingName(object.typeEncoding()), false);
     }
 
     private long deadlineAfterSeconds(long seconds) {

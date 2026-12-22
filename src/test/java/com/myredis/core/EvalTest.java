@@ -185,6 +185,72 @@ class EvalTest {
         assertEquals("+OK\r\n", eval("BGREWRITEAOF"));
     }
 
+    @Test
+    void objectEncodingDependsOnTheValue() {
+        eval("SET", "number", "12345");
+        eval("SET", "short", "hello");
+        eval("SET", "long", "x".repeat(45));
+        eval("SET", "edge", "x".repeat(44));
+        assertEquals("$3\r\nint\r\n", eval("OBJECT", "ENCODING", "number"));
+        assertEquals("$6\r\nembstr\r\n", eval("OBJECT", "ENCODING", "short"));
+        assertEquals("$3\r\nraw\r\n", eval("OBJECT", "ENCODING", "long"));
+        assertEquals("$6\r\nembstr\r\n", eval("OBJECT", "ENCODING", "edge"));
+    }
+
+    @Test
+    void onlyCanonicalNumbersGetTheIntEncoding() {
+        eval("SET", "zeros", "007");
+        eval("SET", "plus", "+5");
+        eval("SET", "negative", "-42");
+        eval("SET", "huge", "99999999999999999999");
+        assertEquals("$6\r\nembstr\r\n", eval("OBJECT", "ENCODING", "zeros"));
+        assertEquals("$6\r\nembstr\r\n", eval("OBJECT", "ENCODING", "plus"));
+        assertEquals("$3\r\nint\r\n", eval("OBJECT", "ENCODING", "negative"));
+        assertEquals("$6\r\nembstr\r\n", eval("OBJECT", "ENCODING", "huge"));
+    }
+
+    @Test
+    void objectEncodingOfMissingKeyIsNilAndBadSubcommandErrors() {
+        assertEquals("$-1\r\n", eval("OBJECT", "ENCODING", "missing"));
+        assertEquals("-ERR unknown subcommand 'FREQ'. Try OBJECT HELP.\r\n", eval("OBJECT", "FREQ", "k"));
+        assertEquals("-ERR wrong number of arguments for 'object' command\r\n", eval("OBJECT"));
+    }
+
+    @Test
+    void incrAddsOneAndRepliesWithTheNewNumber() {
+        eval("SET", "counter", "41");
+        assertEquals(":42\r\n", eval("INCR", "counter"));
+        assertEquals("$2\r\n42\r\n", eval("GET", "counter"));
+    }
+
+    @Test
+    void incrOnMissingKeyStartsFromZero() {
+        assertEquals(":1\r\n", eval("INCR", "fresh"));
+        assertEquals("$3\r\nint\r\n", eval("OBJECT", "ENCODING", "fresh"));
+    }
+
+    @Test
+    void incrRejectsValuesThatAreNotIntegers() {
+        eval("SET", "name", "hello");
+        eval("SET", "padded", "007");
+        assertEquals("-ERR value is not an integer or out of range\r\n", eval("INCR", "name"));
+        assertEquals("-ERR value is not an integer or out of range\r\n", eval("INCR", "padded"));
+        assertEquals("-ERR wrong number of arguments for 'incr' command\r\n", eval("INCR"));
+    }
+
+    @Test
+    void incrRefusesToOverflow() {
+        eval("SET", "max", Long.toString(Long.MAX_VALUE));
+        assertEquals("-ERR increment or decrement would overflow\r\n", eval("INCR", "max"));
+    }
+
+    @Test
+    void incrKeepsTheExpiry() {
+        eval("SET", "counter", "1", "EX", "100");
+        eval("INCR", "counter");
+        assertEquals(":100\r\n", eval("TTL", "counter"));
+    }
+
     private String eval(String cmd, String... args) {
         return new String(eval.evalAndRespond(new RedisCmd(cmd, List.of(args))), UTF_8);
     }
