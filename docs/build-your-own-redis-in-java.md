@@ -499,13 +499,995 @@ Java's `Long.parseLong` happily accepts `"007"` and `"+5"`. Real Redis doesn't t
 
 We only *label* the encoding. The value is still a Java `String` in every case, so we don't get Redis's memory savings yet. The label is what matters for behaviour (`INCR`, `OBJECT ENCODING`), and it sets us up to store real `long`s later.
 
+### Questions I had along the way
+
+**Q: When I send `SET k 5`, how does the server know 5 is an int and not a string?**
+
+The client never says. RESP has no "number" argument, so `5` arrives as a one-byte bulk string: `$1\r\n5\r\n`. The server looks at those bytes and guesses, using three checks in order:
+
+1. Does it parse as a 64-bit number, *and* does turning that number back into text give the exact same bytes? → `int`
+2. Otherwise, is it 44 bytes or less? → `embstr`
+3. Otherwise → `raw`
+
+| You send | Number check | Length | Encoding |
+| --- | --- | --- | --- |
+| `5` | parses, and comes back as `"5"` ✓ | — | `int` |
+| `-42` | ✓ | — | `int` |
+| `007` | parses to 7, but comes back as `"7"` ✗ | 3 | `embstr` |
+| `hello` | doesn't parse ✗ | 5 | `embstr` |
+| 50 x's | ✗ | 50 | `raw` |
+
+The guess runs again on every write: `SET k 5` gives `int`, then `SET k hello` turns the same key into `embstr`.
+
+**Q: So the encoding is "what type we store it as"?**
+
+Almost. Two different labels are at play:
+
+- **Type** comes from the *command*, never from the value. `SET` always makes a string. `LPUSH` would make a list and `HSET` a hash. The type decides which commands are allowed on a key.
+- **Encoding** is how that type is laid out in memory inside the server. The server picks it, and the user mostly never sees it.
+
+**Q: Why exactly 44? Where does that number come from?**
+
+It's whatever is left over in a 64-byte block. Redis wants the object header and the text to sit together in one 64-byte piece of memory:
+
+```text
+|<--------------------------- 64 bytes --------------------------->|
+| robj header (16) | sds header (3) |   text (up to 44)  | \0 (1) |
+```
+
+- **64 bytes** is one of jemalloc's size classes, and also one CPU cache line (more in the deep dive below).
+- **robj header, 16 bytes:** type + encoding (1 byte together), LRU clock (3 bytes), refcount (4), pointer to the data (8).
+- **sds header, 3 bytes:** Redis's own string keeps its length (1), allocated size (1) and a flags byte (1).
+- **`\0`, 1 byte:** C strings end with a zero byte.
+
+16 + 3 + 1 = 20, and 64 − 20 = **44**. Before Redis 3.2 the string header was 8 bytes, so the limit was 64 − 16 − 8 − 1 = **39**. The number isn't magic; it moves whenever the headers change.
+
+| | embstr (≤ 44) | raw (> 44) |
+| --- | --- | --- |
+| Allocations | 1 | 2 |
+| Frees | 1 | 2 |
+| Cache | Usually one cache line | A pointer jump to somewhere else |
+
+In Java this is only a label, because the JVM decides where objects live. We keep 44 so `OBJECT ENCODING` matches real Redis.
+
+## Deep dive: How memory works
+
+The 44-byte question opened a door: to really understand why Redis lays out bytes the way it does, you need to know how memory works under your program. This section goes slowly, one step at a time, in the order the questions came up.
+
+**The plan:**
+
+1. Memory is a row of numbered bytes
+2. Stack vs heap: where your program's data lives
+3. Asking for memory: `malloc`, `free`, and what the allocator does
+4. Size classes: why asking for 50 bytes gets you 64
+5. CPU caches and cache lines: why being close in memory is fast
+6. Alignment and padding: why structs are bigger than you'd expect
+7. Redis's `robj` and `sds`, byte by byte
+8. How Java does all of this differently
+
+### Step 1: Memory is a row of numbered bytes
+
+Picture RAM as a very long street of tiny houses. Each house holds **one byte** (8 bits, a number from 0 to 255), and each house has a house number: its **address**.
+
+```text
+address:  1000  1001  1002  1003  1004  1005 ...
+value:     72   101   108   108   111    0   ...
+           'H'  'e'   'l'   'l'   'o'   end
+```
+
+That's the string "Hello": five bytes in a row, then a zero byte marking the end. That zero byte is the `\0` in the 44 calculation.
+
+A **pointer** is just a variable that holds an address. "The text starts at house 1000" is a pointer. Redis's object header holds one, pointing at the value.
+
+### 32-bit vs 64-bit
+
+The "bits" of an architecture mostly tell you **how big an address is**:
+
+| | Address size | Largest address | Memory you can point at |
+| --- | --- | --- | --- |
+| 32-bit | 4 bytes | ~4.29 billion | **4 GB** |
+| 64-bit | 8 bytes | ~18 quintillion | Practically unlimited |
+
+That's why old 32-bit Windows couldn't use more than 4 GB of RAM: it ran out of house numbers. On a 64-bit machine **every pointer takes 8 bytes**, and that's 8 of the 16 bytes in Redis's object header. On a 32-bit machine the header would be 12 bytes and the leftover wouldn't be 44. The 44 is a 64-bit number.
+
+**Check yourself:** an array of 1,000 pointers takes how many bytes on 64-bit? On 32-bit?
+
+### What RAM physically is
+
+**Q: RAM is just capacitors storing electrical charge, right? And my program talks to registers to store data in them?**
+
+The first half is right. Main memory is **DRAM** (dynamic RAM), and each bit is a tiny capacitor plus a transistor acting as its gate:
+
+- Charged means 1, empty means 0. Eight of them make one byte, one house on our street.
+- Capacitors leak, so the memory controller **refreshes** every row about every 64 ms. That's the "dynamic" in DRAM.
+
+The correction: **registers are not in RAM.** They're a handful of slots inside the CPU itself.
+
+```text
+  CPU chip                                     RAM sticks
+ ┌────────────────────────────────┐           ┌──────────────┐
+ │ registers  (~16 slots, 8 bytes)│           │ DRAM          │
+ │ L1 cache   (~64 KB)            │ ◄──bus──► │ capacitors    │
+ │ L2 / L3 cache (MBs)            │           │ (GBs)         │
+ └────────────────────────────────┘           └──────────────┘
+   fastest, tiny  ───────────────────────────►  slow, huge
+```
+
+- **Registers** are where the CPU does maths. It can't add two numbers sitting in RAM; it loads them into registers first.
+- **Caches** are SRAM (flip-flop circuits, no capacitors): faster, pricier, smaller.
+- **RAM** is big and cheap, but a trip there is roughly 100× slower than a register.
+
+### How Java code reaches the hardware
+
+1. `javac` turns Java into bytecode.
+2. The JVM's JIT compiler turns hot bytecode into real machine code.
+3. That machine code is instructions like *load 8 bytes from address X into register R1*, *add 1 to R1*, *store R1 back to address X*. That is literally our `INCR`.
+4. The CPU checks its caches first and only goes out to the capacitors on a miss. It never fetches a single byte from RAM: it always pulls 64 bytes at a time (Step 5).
+
+One more detail for later: the addresses your program sees aren't real capacitor locations. The OS gives every program its own **virtual** address street and maps it onto physical RAM behind the scenes.
+
+### Step 2: Stack vs heap
+
+**Q: Now that we know how memory exists physically, how do the stack and the heap work?**
+
+Your program's virtual address street (Step 1) is split into regions:
+
+```text
+high addresses
+ ┌──────────────────┐
+ │ stack            │  ↓ grows down, one per thread
+ │                  │
+ │   (free space)   │
+ │                  │
+ │ heap             │  ↑ grows up
+ ├──────────────────┤
+ │ globals / static │
+ │ code (text)      │
+ └──────────────────┘
+low addresses
+```
+
+**The stack is a pile of trays.** Every function call puts a **frame** on top. The frame holds that call's local variables, its arguments and where to return to. When the function returns, its frame comes off.
+
+```text
+evalIncr() called          evalIncr() returns
+┌──────────────┐
+│ evalIncr     │ key, incremented
+├──────────────┤          ┌──────────────┐
+│ evalAndResp. │          │ evalAndResp. │
+├──────────────┤          ├──────────────┤
+│ handle()     │          │ handle()     │
+└──────────────┘          └──────────────┘
+```
+
+- **Why it's fast:** one CPU register, the **stack pointer**, marks the top. Making room is literally "subtract 32 from the stack pointer", and freeing it is "add 32 back". No searching, no bookkeeping.
+- **The catch:** it's small (usually 8 MB for a main thread, about 512 KB to 1 MB for a Java thread, the "1 MB per thread" from Lesson 4), sizes must be known up front, and the data is gone the moment the function returns. Recurse too deep and you run off the end: `StackOverflowError`.
+
+**The heap is a warehouse.** You ask for a box of any size, at any time, and it stays until someone throws it out.
+
+- **In C:** `malloc(64)` returns a pointer to 64 bytes, and you must call `free()` later. Forget, and you leak memory. Free it twice, and you corrupt it.
+- **In Java:** `new` puts the object on the heap, and the **garbage collector** frees it once nothing points to it.
+- **Why it's slower:** the allocator has to *find* a free spot that fits and keep track of what's in use (Step 3).
+
+| | Stack | Heap |
+| --- | --- | --- |
+| Lifetime | Until the function returns | Until freed (C) or unreachable (Java) |
+| Size | Small, fixed per thread | As much as the machine has |
+| Speed | Move one register | Search for space, keep records |
+| Who cleans up | Automatic | You (C) or the garbage collector (Java) |
+
+**In our own code:**
+
+```java
+long incremented = Math.incrementExact(...);
+store.put(key, new RedisObject(Long.toString(incremented), ...));
+```
+
+`incremented` is a local, so it sits in `evalIncr`'s stack frame and dies when it returns. The `RedisObject` must outlive the function so the next `GET` can find it, so it goes on the heap, and the `HashMap` holds a pointer to it. **Every Redis value lives on the heap**, which is why Redis cares so much about how heap allocation works.
+
+**Check yourself:** in `handle()` we write `ByteArrayOutputStream replies = new ByteArrayOutputStream()`. Which part is on the stack, and which on the heap?
+
+**Q: Shouldn't all of it be on the heap? Maybe `replies` stays on the stack and the `ByteArrayOutputStream` goes on the heap?**
+
+Yes, that second guess is exactly right. The one fix is in the wording: `replies` isn't an object. It's a **reference**, an 8-byte variable holding the address of the object.
+
+```text
+ STACK (handle's frame)            HEAP
+┌──────────────────────┐        ┌───────────────────────────┐
+│ replies = 0x7f3a10 ──┼──────► │ ByteArrayOutputStream     │
+│ data    = 0x7f9c40   │        │   count = 0               │
+│ consumed = 0         │        │   buf ────────────────────┼──► byte[32] (also heap)
+└──────────────────────┘        └───────────────────────────┘
+```
+
+- **`new ByteArrayOutputStream()`** builds the object on the heap. Inside it is another pointer, to a `byte[]` buffer, and that's on the heap too.
+- **`replies`** is a local, so its 8 bytes sit in `handle()`'s stack frame.
+- **`consumed`** is an `int` local, so the number itself lives on the stack. There's no heap object at all.
+
+The rule in Java:
+
+- Locals of a primitive type (`int`, `long`, `boolean`...): the value itself is on the stack.
+- Locals of an object type: the **reference** is on the stack, and the **object** is always on the heap.
+- Fields inside an object live wherever the object lives, which is the heap.
+
+When `handle()` returns, its frame is thrown away, along with the `replies` reference. Nothing points at that `ByteArrayOutputStream` any more, so the garbage collector can reclaim it later. The reply bytes survive only because `toByteArray()` copied them into a new array that we returned.
+
+(Footnote: the JIT is allowed to cheat. If it can prove an object never leaves a method, *escape analysis* may break it into plain stack locals and skip the heap entirely. The model above is still the right way to think about it.)
+
+**Q: So stack and heap is just my bytecode telling the hardware "I need this many bytes in registers and this many in RAM"?**
+
+Close, but one big mix-up: **the stack is not the registers. Both the stack and the heap are in RAM.** They're two regions of the same memory, used by two different conventions.
+
+```text
+ CPU                                   RAM (one long street of bytes)
+┌─────────────────────┐          ┌──────────────────────────────────────┐
+│ registers           │          │ code │ globals │ heap ↑ ... ↓ stack │
+│   stack pointer ────┼────────► │                              ▲       │
+│   R1, R2, ...       │          │                         top of stack │
+└─────────────────────┘          └──────────────────────────────────────┘
+```
+
+- **Registers** are ~16 scratch slots inside the CPU where the actual maths happens. Neither the stack nor the heap lives there.
+- **The stack** is a chunk of RAM. One register, the stack pointer, just *remembers where its top is*. The register holds an address, not your data.
+- **The heap** is another chunk of the same RAM.
+
+**The hardware doesn't know which is which.** To the CPU it's all just addresses. "Stack" and "heap" are rules the software agrees on:
+
+- **The stack** is managed by the compiled code itself: every function starts with "move the stack pointer down by N bytes" and ends with "move it back".
+- **The heap** is managed by an allocator, `malloc` in C or the JVM's heap manager in Java, which hands out free pieces and keeps records.
+- **The OS** sits underneath both. It hands the program RAM in 4 KB pages (16 KB on Apple Silicon), and decides where those pages really are in the capacitors (virtual memory, Step 1).
+
+And one small fix: bytecode never talks to the hardware. The JVM's JIT turns it into machine code first, and that machine code is what moves the stack pointer and reads/writes RAM.
+
+### Step 3: Asking for memory: malloc, free and the allocator
+
+**Q: How does the allocator find me a free piece of the heap, and why is that slower than the stack?**
+
+**Where the heap comes from.** The allocator (`malloc` in C) doesn't ask the OS for every little request. That would be a slow system call each time. Instead it grabs big chunks from the OS (with `mmap`, in pages) and slices them up itself.
+
+**Every block carries a hidden header.** When you call `malloc(24)`, the allocator reserves a bit more and writes its own notes just *before* the address it gives you:
+
+```text
+             what you get back
+                    ▼
+┌──────────────┬─────────────────────────┐
+│ header       │ your 24 bytes           │
+│ size=32, used│                         │
+└──────────────┴─────────────────────────┘
+```
+
+That's how `free(p)` knows how big the block was: it peeks at the header just before `p`.
+
+**Finding a free spot: the free list.** The simplest allocator keeps a linked list of free blocks and, on every `malloc`, walks it looking for one big enough ("first fit"):
+
+```text
+heap:  [used 32][FREE 16][used 64][FREE 128][used 16][FREE 48]
+free list:        ●───────────────►●──────────────────►●
+
+malloc(40):
+  FREE 16?  too small → next
+  FREE 128? fits → split it into [used 48][FREE 80]
+```
+
+**Giving it back.** `free(p)` marks the block free and puts it back on the list. If its neighbour is free too, the two are **merged** (coalesced) into one bigger block, so the heap doesn't crumble into tiny pieces.
+
+**The enemy: fragmentation.** After lots of mixed-size mallocs and frees, the heap looks like Swiss cheese:
+
+```text
+[used][free 16][used][free 24][used][free 16][used][free 32]
+```
+
+There are 88 free bytes in total, but `malloc(40)` can't use any of them, because no single hole is 40 bytes. That wasted space is **fragmentation**, and it's a big reason Redis reports `mem_fragmentation_ratio` in `INFO`.
+
+**Why the heap is slower than the stack:**
+
+| Stack | Heap |
+| --- | --- |
+| One instruction: move the stack pointer | Search a list for a block that fits |
+| No records at all | Write a header, split blocks, merge on free |
+| Frees itself on return | Someone must call `free` (or a GC must run) |
+| Data is packed tight at the top | Blocks are scattered, so more cache misses (Step 5) |
+| One stack per thread, no sharing | Shared by all threads, so it needs locks or per-thread pools |
+| — | Sometimes has to ask the OS for more pages (a system call) |
+
+**Why Redis cares.** With millions of small values, every allocation's header, rounding and fragmentation adds up. That's why Redis uses jemalloc, which avoids the slow search by sorting blocks into fixed **size classes** (Step 4), and why `embstr` squeezes header and text into *one* allocation instead of two.
+
+**The Java twist** (more in Step 8): the JVM doesn't use a free list for new objects. Each thread gets its own chunk of heap (a TLAB) and just bumps a pointer forward, almost as cheap as the stack. The cost shows up later instead, when the garbage collector has to clean up.
+
+**Check yourself:** `embstr` uses one allocation and `raw` uses two. Using what you know now, name two reasons the one-allocation version is cheaper.
+
+**Q (my answer to the check): one allocation is faster because one pointer covers both, while `raw` has to keep track of two completely different locations?**
+
+That's the right idea: it's about **locality**. One small correction first: `embstr` still has a pointer in its header. It just points to the bytes *right next to* the header, in the same block:
+
+```text
+embstr: one allocation
+┌──────────── 64 bytes ────────────┐
+│ robj header │ sds hdr │ "hello\0" │   ← ptr points 16 bytes ahead
+└─────────────────────────────────┘
+
+raw: two allocations
+┌─────────────┐            ┌──────────────────────────┐
+│ robj header │── ptr ───► │ sds hdr │ "long text..." │   ← somewhere else entirely
+└─────────────┘            └──────────────────────────┘
+```
+
+So reading an `embstr` value means one trip to memory, and it's probably already in the same cache line as the header. Reading a `raw` value means following a pointer to a second, unrelated place: a likely cache miss (Step 5). Chasing pointers across memory is one of the most expensive things a CPU does.
+
+Four reasons in all, and the first is yours:
+
+1. **Locality:** header and text sit together, so one memory trip and often one cache line.
+2. **One `malloc` instead of two:** the free-list search, splitting and bookkeeping from Step 3 happen once.
+3. **One `free` instead of two:** deleting the key gives one block back.
+4. **One hidden allocator header instead of two, and fewer leftover holes:** less wasted space, less fragmentation.
+
+The price: an `embstr` can't grow in place. Append to it and Redis has to turn it into a `raw` string. That's why Redis treats `embstr` as read-only.
+
+### Step 4: Size classes: why asking for 50 bytes gets you 64
+
+The free list from Step 3 has two problems: searching for a fit is slow, and mixed sizes make Swiss cheese. Modern allocators like **jemalloc** (Redis's default) solve both with one idea: **only hand out a few fixed sizes**.
+
+**Size classes.** Every request is rounded up to the nearest class:
+
+```text
+8  16  32  48  64  80  96  112  128  160  192  224  256  320 ...
+```
+
+`malloc(50)` gets 64. `malloc(65)` gets 80. Small classes are close together, and they spread out as sizes grow, so the rounding never wastes more than about 20%.
+
+**Slabs: one size per shelf.** jemalloc takes a run of pages and cuts it into equal slots, all of *one* class. A small bitmap says which slots are taken:
+
+```text
+slab for class 64 (one page cut into 64-byte slots)
+┌────┬────┬────┬────┬────┬────┬────┬────┐
+│used│used│FREE│used│FREE│FREE│used│... │
+└────┴────┴────┴────┴────┴────┴────┴────┘
+bitmap: 1 1 0 1 0 0 1 ...
+```
+
+**`malloc(50)` now goes:**
+
+1. Round 50 up to class 64.
+2. Go to the 64-byte slab.
+3. Find the first 0 in the bitmap (one CPU instruction can scan 64 bits at once).
+4. Flip it to 1 and return that slot's address.
+
+**`free(p)`:** work out which slab `p` is in, and flip its bit back to 0.
+
+**What this fixes compared with the free list:**
+
+| Free list (Step 3) | Size classes + slabs |
+| --- | --- |
+| Walk a list to find a fit | Jump straight to the right shelf, scan a bitmap |
+| A header on every block | No per-block header: the slab knows the size of everything on it |
+| Split and merge blocks | Never split or merge: every slot on a shelf is the same size |
+| Holes of random sizes | A freed slot fits the next request of that class exactly |
+| One shared heap, locks | Per-thread caches of free slots, so mostly no locks |
+
+**The price: internal fragmentation.** Ask for 50, get 64, and 14 bytes sit unused *inside* your block. That's predictable, bounded waste instead of random holes, and it's a good trade.
+
+**Back to Redis's 44.** An `embstr` asks for header + text in *one* allocation: 16 (robj) + 3 (sds header) + text + 1 (`\0`).
+
+| Value length | embstr would ask for | Size class |
+| --- | --- | --- |
+| 5 (`hello`) | 25 | 32 |
+| 30 | 50 | 64 |
+| **44** | **64** | **64, exactly full** |
+| 45 | 65 | 80, so Redis switches to `raw` here |
+
+So 44 is the longest string whose whole object still lands in the 64-byte class. Redis also asks jemalloc how big the slot it got really is, and records that in the sds header. So a 25-byte request knows it actually has 32 bytes to grow into.
+
+**Check yourself:** for a 10-byte value, how many bytes would the embstr allocation ask for, and which size class would it land in?
+
+**Q: The size classes look random. 8 → 16 adds 8, 16 → 32 adds 16, then 128 → 160 adds 32. How are these sizes decided?**
+
+First, these are **bytes**, not bits. The pattern is: **every doubling is split into 4 equal steps**, so the step grows as the sizes grow.
+
+| Range | Step | Classes |
+| --- | --- | --- |
+| tiny | — | 8 |
+| 16 → 64 | 16 (the minimum) | 16, 32, 48 |
+| 64 → 128 | 16 | 64, 80, 96, 112 |
+| 128 → 256 | 32 | 128, 160, 192, 224 |
+| 256 → 512 | 64 | 256, 320, 384, 448 |
+| 512 → 1024 | 128 | 512, 640, 768, 896 |
+
+Step = (start of the range) ÷ 4. From 64 up, every range has exactly four classes. Below 64, the step can't go under 16, because on 64-bit machines `malloc` must return addresses that are multiples of 16 (alignment, Step 6), so that range only gets three classes.
+
+**Why grow the step instead of keeping it fixed?** It keeps the *percentage* wasted roughly the same at every size:
+
+- The worst case in each range is asking for one byte more than a class. For example, 129 → 160 wastes 31 of 160 bytes, about 19%. Across the table, waste stays around 20% or less.
+- **Only powers of two** (64, 128, 256...) would be simpler, but asking for 65 would give you 128: almost half wasted.
+- **A fixed step of 8 or 16 for everything** would mean thousands of classes. Each class needs its own shelves (slabs), so memory would be spread across lots of half-empty shelves, which is fragmentation again.
+
+Four steps per doubling is the middle ground jemalloc chose.
+
+**Q: And `malloc`, is that a Java thing? What exactly is it?**
+
+No. `malloc` ("memory allocate") is a function from the **C standard library**. Any C or C++ program calls it to get heap memory, and calls `free` to give it back. Redis is written in C, so every Redis value starts with a `malloc` call.
+
+- **The default `malloc`** comes from the system's C library: glibc's on Linux, Apple's libmalloc on your Mac.
+- **jemalloc** is a different implementation of the same function, a drop-in replacement. Redis links it in when it's built, so `malloc` calls in Redis go to jemalloc's size classes and slabs instead.
+
+**Java doesn't call `malloc` for your objects.** When the JVM starts, it reserves one big heap from the OS (the `-Xmx` size) and manages that memory itself. `new RedisObject(...)` just bumps a pointer inside that heap (Step 3's Java twist), and the garbage collector does the freeing. The JVM itself is written in C++ and uses `malloc` for its own internal bookkeeping, but your Java code never touches it. That's also why our `embstr` is only a label (Step 8).
+
+**Q: Why were we having this whole conversation? It's all linked to the 44, right?**
+
+Yes. Every step is one link in the chain that explains that number:
+
+1. Every Redis value lives on the **heap** (Step 2).
+2. Heap memory comes from an **allocator**, and every allocation has a cost (Step 3).
+3. jemalloc hands out **fixed size classes**, and **64** is one of them (Step 4).
+4. An `embstr` packs header + text into **one** allocation, and 16 + 3 + 1 = 20 leaves **44** bytes of text in a 64-byte slot.
+5. Why fight so hard for *one 64-byte block*? Because that's how the CPU reads memory: Step 5.
+
+### Step 5: CPU caches and cache lines
+
+**Memory has layers, and each one is much slower than the one above.** Rough numbers for a modern machine:
+
+| Where the data is | Time to get it | If 1 ns were 1 second |
+| --- | --- | --- |
+| Register | ~0.3 ns | instant |
+| L1 cache (~64–128 KB per core) | ~1 ns | 1 second |
+| L2 cache (MBs) | ~4 ns | 4 seconds |
+| L3 cache (tens of MBs, shared) | ~15 ns | 15 seconds |
+| RAM | ~80–100 ns | 1.5 minutes |
+
+Going all the way to RAM is roughly **100× slower** than L1. While it waits, the CPU could have run hundreds of instructions.
+
+**The CPU never fetches one byte. It fetches a whole cache line.** When you read a single byte from RAM, the CPU pulls in the **64-byte block** around it (128 bytes on Apple Silicon) and keeps it in cache. The next read anywhere in that block is nearly free.
+
+```text
+you read byte 1000
+RAM:   ... [ 960 ............ 1000 ............ 1023 ] ...
+                └──────── whole 64-byte line copied into L1 ────────┘
+then reading 1001, 1002 ... 1023 → already in L1, ~1 ns each
+```
+
+That's **spatial locality**: data that's used together should sit together. The CPU even has a **prefetcher** that spots you walking forward through memory and loads the next lines before you ask.
+
+**Why pointer chasing is so expensive.** Following a pointer means "go to some other address". If that address isn't in a cache line we already have, the CPU stalls for a full trip to RAM, about 100 ns, before it can even see the next pointer.
+
+**Back to Redis:**
+
+```text
+embstr: one 64-byte slot = one cache line
+[ robj header | sds hdr | "hello..." ]       → 1 trip to RAM, at most
+
+raw: two allocations in different places
+[ robj header ] ──ptr──► [ sds hdr | "long text..." ]
+      trip 1                     trip 2      → 2 trips, ~2× the wait
+```
+
+jemalloc's 64-byte slots start at multiples of 64, so on a 64-byte-line machine an `embstr` fills **exactly one cache line**. Reading a key's value costs one memory trip instead of two. Across millions of `GET`s, that's the payoff behind the 44.
+
+**Check yourself:** summing a 1-million-element `int[]` versus walking a 1-million-node linked list of `Integer`s. Which is faster, and why, in terms of cache lines?
+
+**Q (my answer to the check): the array is faster because it's in one place, so we don't have to traverse it, we get it in one go?**
+
+Right answer, with one refinement: we still walk through *both* one by one. The difference is **how many trips to RAM** that walk costs.
+
+**The `int[]`:** one solid block of 4 million bytes (1,000,000 × 4).
+
+```text
+[ 1 | 2 | 3 | ... | 16 ][ 17 | 18 | ... | 32 ][ ... ]
+ └── one 64-byte line ──┘└── next line ──────┘
+```
+
+- One 64-byte cache line holds **16 ints**, so one trip to RAM pays for 16 elements.
+- About 62,500 lines in total, and the **prefetcher** sees us walking forward and loads lines before we need them. Most reads hit L1.
+
+**The linked list:** every element is its own little heap object, placed wherever the allocator found room.
+
+```text
+[Node]──►        [Node]──►    [Node]──► ...
+  └─►[Integer 1]    └─►[Integer 2]  └─►[Integer 3]
+```
+
+- Each step means two pointer jumps: Node → its `Integer`, and Node → the next Node. Each jump can be a cache miss, about 100 ns.
+- The prefetcher can't help. It doesn't know where the next node is until the current one has arrived.
+- It's bigger too: about 4 bytes per element in the array, versus roughly 40 for a Node plus an `Integer` object.
+
+In practice the array is often **10× or more faster**, even though both are "just a loop". Same algorithm, same big-O, and a completely different speed. That's locality, and it's the same reason `embstr` beats `raw`.
+
+### Step 6: Alignment and padding
+
+**The rule: a value should start at an address that's a multiple of its own size.** A 4-byte `int` starts at a multiple of 4, and an 8-byte `long` or pointer at a multiple of 8. That's **natural alignment**.
+
+```text
+address:  0   1   2   3   4   5   6   7   8   9  10  11  12  13  14  15
+          [──────── long, aligned ─────]
+                  [──────── long, misaligned (starts at 2) ─────]
+```
+
+**Why the CPU cares:**
+
+- The CPU moves data in aligned chunks. An aligned 8-byte value comes in one piece. A misaligned one can **straddle two cache lines**, which means two fetches and stitching the halves together.
+- Some CPUs simply refuse misaligned loads and crash the program. Others allow them but run slower.
+- Atomic instructions, the ones that make multithreaded counters safe, generally require alignment.
+
+**Padding: the compiler inserts empty bytes to keep fields aligned.** In C:
+
+```c
+struct Bad  { char a; long b; char c; };   // 24 bytes
+struct Good { long b; char a; char c; };   // 16 bytes
+```
+
+```text
+Bad:   [a][· · · · · · ·][b b b b b b b b][c][· · · · · · ·]   = 24
+        1     7 padding        8           1     7 padding
+
+Good:  [b b b b b b b b][a][c][· · · · · ·]                     = 16
+             8           1  1   6 padding
+```
+
+Same three fields, and 8 bytes saved just by **ordering them biggest first**. The padding at the end is there so that in an array of these structs, every element's `long` is still aligned.
+
+**Where the "minimum step 16" came from (Step 4).** `malloc` doesn't know what you'll put in your bytes, so it must return an address aligned for the *strictest* type on the machine. On 64-bit systems that's 16 bytes (some vector and `long double` types). So every `malloc` result is a multiple of 16, and the small size classes go up in 16s.
+
+**How Redis's headers dodge padding.**
+
+- **`robj` is exactly 16 bytes with no waste.** Redis packs type (4 bits) + encoding (4 bits) + LRU clock (24 bits) into one 32-bit chunk, then the 4-byte refcount. That's 8 bytes, so the 8-byte pointer lands perfectly on offset 8.
+
+```text
+offset: 0         4          8                       16
+        [type|enc|lru][refcount][        ptr         ]
+            4 bytes    4 bytes        8 bytes        = 16, zero padding
+```
+
+- **The sds header is 3 bytes, not 4 or 8**, because Redis marks it `__attribute__((packed))`, which tells the compiler "no padding here". That's safe because its fields are single bytes, and the text after it is plain chars, which need no alignment.
+
+Without those tricks the header math would be bigger, and the 44 would be smaller.
+
+**Java does this for you:** the JVM lays out each object's fields itself, groups them by size to cut padding, and lines every object up on an 8-byte boundary (Step 8).
+
+**Check yourself:** how big is `struct { char a; int b; char c; }`, and how big if you reorder it to `{ int b; char a; char c; }`?
+
+**Q (my answer to the check): the first is 12, because `char a` takes 4 bytes, `int b` 4, and `char c` 1 plus padding. The reordered one is 6 plus padding?**
+
+12 is right, but for a slightly different reason. A `char` always takes **1 byte**. The other 3 bytes after it are padding, there so `b` can start at offset 4:
+
+```text
+struct { char a; int b; char c; }
+offset: 0   1   2   3   4   5   6   7   8   9  10  11
+       [a][· · ·      ][b  b  b  b    ][c][· · ·     ]   = 12
+        1   3 padding    4 (starts at 4)  1  3 padding
+```
+
+The reordered one uses 6 bytes of real data, but its size is **8**, not 6:
+
+```text
+struct { int b; char a; char c; }
+offset: 0   1   2   3   4   5   6   7
+       [b  b  b  b   ][a][c][· ·  ]   = 8
+```
+
+Why not stop at 6? Think of an **array** of these structs. If each one were 6 bytes, the second element would start at offset 6, and its `int b` would sit at address 6, which isn't a multiple of 4: misaligned. So the compiler rounds a struct's size up to a multiple of its **largest field's alignment** (4 here). That way every element in an array starts aligned.
+
+| Layout | Real data | Padding | Size |
+| --- | --- | --- | --- |
+| `char, int, char` | 6 | 6 | 12 |
+| `int, char, char` | 6 | 2 | 8 |
+
+Same fields, **a third smaller**. Across millions of objects, field order alone is real memory.
+
+### Step 7: Redis's `robj` and `sds`, byte by byte
+
+Everything from Steps 1–6 comes together here.
+
+**The object header, `robj`** (from Redis's `server.h`):
+
+```c
+typedef struct redisObject {
+    unsigned type:4;
+    unsigned encoding:4;
+    unsigned lru:24;
+    int refcount;
+    void *ptr;
+} robj;
+```
+
+| Field | Size | What it's for |
+| --- | --- | --- |
+| `type` | 4 bits | string, list, hash, set, zset. Checked by commands (`WRONGTYPE`) |
+| `encoding` | 4 bits | `int`, `embstr`, `raw`... Our `TypeEncoding` byte is these two fields together |
+| `lru` | 24 bits | When the key was last touched. Used by LRU eviction (a later lesson) |
+| `refcount` | 4 bytes | How many places point to this object. Freed when it drops to 0 |
+| `ptr` | 8 bytes | A pointer to the value (or, for `int`, the value itself) |
+
+4 + 4 + 8 = **16 bytes**, and the pointer starts at offset 8, so zero padding (Step 6).
+
+**The string header, `sds`** ("simple dynamic string"):
+
+```c
+struct __attribute__((packed)) sdshdr8 {
+    uint8_t len;
+    uint8_t alloc;
+    unsigned char flags;
+    char buf[];
+};
+```
+
+- `len`: how many bytes the string has. That's why `STRLEN` is instant and strings can contain `\0` (binary safe, Lesson 11).
+- `alloc`: how many bytes are reserved, so appends can often grow in place.
+- `flags`: which header size this is. `sdshdr8` stores lengths in 1 byte (up to 255). Longer strings use `sdshdr16`, `32` or `64`, which have bigger headers.
+- `buf`: the text, followed by a `\0`, so plain C string functions still work on it.
+- `packed`: no padding, so the header is exactly 3 bytes.
+
+A neat trick: an `sds` pointer points at `buf`, the text itself, not at the header. Redis finds the header by stepping backwards: `flags` is always the byte just before the text.
+
+**An `embstr` with 44 characters, every byte accounted for:**
+
+```text
+offset: 0             4           8            16   17     18     19               63
+        [type|enc|lru][refcount  ][    ptr     ][len][alloc][flags][ text: 44 bytes ][\0]
+        └──────────── robj: 16 bytes ──────────┘└───── sds: 3 ────┘└────── 44 ──────┘ 1
+                                     ptr ───────────────────────────► offset 19
+total: 16 + 3 + 44 + 1 = 64 = one size class = one cache line
+```
+
+**What `SET k <value>` does in real Redis:**
+
+1. The value arrives as bytes (Lesson 2).
+2. If it's a clean integer, Redis uses `int`. Otherwise, if it's ≤ 44 bytes, it calls `createEmbeddedStringObject`: **one** `malloc` of 16 + 3 + len + 1 bytes, which fills in both headers.
+3. Otherwise it calls `createRawStringObject`: one `malloc` for the `robj`, and a **second** for the `sds`.
+
+**The `int` encoding is even cheaper:** there's no string at all. The number is stored *directly in the 8-byte `ptr` field*, so a 64-bit number fits exactly where an address would go. `SET counter 100` allocates just the 16-byte header.
+
+It goes further: Redis keeps **shared integer objects for 0 to 9999**, made once at startup. `SET a 5` and `SET b 5` can both point at the same object, and `refcount` counts the sharers. (Redis skips this when eviction is based on LRU/LFU, because each key then needs its own `lru` field.)
+
+**Check yourself:** in real Redis, how many bytes are allocated for each of these values?
+
+- `SET greeting hello`
+- `SET bio <60 characters>`
+- `SET age 30`
+
+**Q: I don't get it. Can you explain it more simply: what is the whole object, and why does each offset start where it does?**
+
+Think of an `embstr` as **one row of 64 numbered seats**, seat 0 to seat 63. Each seat holds one byte. An **offset** is just a seat number: how many bytes from the start of the row.
+
+Let's fill the row for `SET greeting hello`, one group at a time. Each group sits down **right after the one before it**, so the offsets are just a running total.
+
+**Seats 0–15: the ID card (16 bytes).** Every Redis value starts with this, whatever it holds. It answers four questions:
+
+| Seats | Question | For `hello` |
+| --- | --- | --- |
+| 0–3 | What is it, how is it stored, when was it last used? | string, embstr, a timestamp |
+| 4–7 | How many places use me? | 1 |
+| 8–15 | Where is my actual data? | "at seat 19" |
+
+Why does the "where" start at seat 8? It's an 8-byte address, and Step 6 says an 8-byte value must start on a multiple of 8. The first two answers take exactly 4 + 4 = 8 seats, so seat 8 is free and aligned. Nothing is wasted.
+
+**Seats 16–18: the string's sticky note (3 bytes).** Before the text, the string writes a tiny note:
+
+| Seat | Says | For `hello` |
+| --- | --- | --- |
+| 16 | How long am I? | 5 |
+| 17 | How much room do I have? | 5 |
+| 18 | Which kind of note is this? | "small" |
+
+It starts at 16 because the ID card ended at 15. These are 1-byte values, and 1-byte values can sit anywhere, so there's no gap.
+
+**Seats 19–23: the text itself.** `h e l l o` starts at 16 + 3 = **19**. That's the seat the ID card's "where" points to.
+
+**Seat 24: the end marker.** One zero byte, so old C code knows where the text stops.
+
+```text
+seat:  0 ─────── 7 8 ────── 15 16 17 18 19 ── 23 24
+      [ what+uses ][  where   ][5 ][5 ][s ][hello][0]
+       └── ID card: 16 ───────┘└ note: 3 ┘ text  end
+                        └─ "where" points at seat 19 ─┘
+used: 25 seats → jemalloc rounds up to a 32-seat row
+```
+
+**Why build it this way?** Everything Redis needs about this value is in one small row, so:
+
+- one `malloc` creates it (Step 3),
+- it fits one size class (Step 4),
+- one trip to memory reads all of it (Step 5).
+
+**And the 44?** Make the text longer and the row fills up. The ID card (16) + note (3) + end marker (1) always take 20 seats. The biggest row Redis wants is 64 seats. So the text gets at most 64 − 20 = **44** seats. One letter more and it no longer fits, so Redis splits it into two separate rows: that's `raw`.
+
+**Q: What exactly *is* embstr? We keep saying it. What should come to mind when I hear it?**
+
+**embstr = "embedded string".** The text is *embedded*, built right into the same memory block as the object's ID card. That's the whole idea.
+
+Picture three ways to hand someone a value:
+
+| Encoding | Picture | What's actually in memory |
+| --- | --- | --- |
+| `int` | A card with the answer **written on it**: "42" | Just the ID card. The number sits in the "where" slot itself |
+| `embstr` | A lunchbox with the **food packed inside** | ID card + text in **one** block |
+| `raw` | A lunchbox with a note: "food is in the fridge" | ID card in one block, pointing to the text in **another** block |
+
+So when you hear **embstr**, think: *short text, packed inside its own object, one piece of memory*. And **raw** means *long text, kept somewhere else, two pieces of memory*.
+
+Same string type, and the user can't tell the difference. Only the packing changes.
+
+**Step 7 again, with the lunchbox picture in mind**
+
+Every Redis value is made of up to three parts. Here are their plain names next to the real C names:
+
+| Plain name | Real name | Size | What it holds |
+| --- | --- | --- | --- |
+| **ID card** | `robj` | 16 bytes, always | What it is (type), how it's packed (encoding), last used (lru), how many users (refcount), where the data is (ptr) |
+| **Sticky note** | `sds` header | 3 bytes | The text's length, its room, which kind of note |
+| **The food** | the text | any size | The actual bytes, plus one `\0` at the end |
+
+The encoding just decides **how these parts are packed**. Here's each case, using seats (bytes) from earlier.
+
+**`SET age 30` → int: answer written on the card**
+
+```text
+one block, 16 seats
+[ what+uses (0–7) | where = 30 (8–15) ]
+```
+
+There's no note and no food. The "where" slot holds the number 30 itself instead of an address. Cost: **16 bytes, one block**. And since 30 is under 10,000, Redis can even reuse a shared card that already exists.
+
+**`SET greeting hello` → embstr: food packed inside the lunchbox**
+
+```text
+one block, 25 seats used → 32-seat slot
+[ ID card (0–15) ][ note (16–18) ][ hello (19–23) ][\0 (24)]
+        where ──────────────────────► 19
+```
+
+The card, the note and the food all sit in one block, and "where" points a few seats ahead, inside the same box. Cost: **one block, one trip to memory**.
+
+**`SET bio <60 characters>` → raw: the note says "food's in the fridge"**
+
+This one you'll draw yourself (see the check below). The hint: 60 is more than 44, so the food doesn't fit in the lunchbox.
+
+**Why the offsets are what they are:** each part sits **right after** the one before it, so each offset is a running total: card at 0, note at 16, text at 16 + 3 = 19. The only rule bending this is alignment (Step 6): the 8-byte "where" must start on a multiple of 8, and it lands on seat 8 exactly, because the first 8 seats are already full.
+
+**Why 44, one last time:** card (16) + note (3) + end marker (1) = 20 seats that are always there. The lunchbox Redis wants is 64 seats, the size class and cache line from Steps 4 and 5. 64 − 20 = **44 seats of food**.
+
+**Check yourself:** draw `SET bio <60 characters>` as `raw`. How many blocks are there, what's in each one, and roughly how many bytes in total?
+
+**Q (my answer to the check): the 16-byte card is always there, plus the 3-byte note, so 19 for sure. The first 8 bytes say what kind of data it is, the next 8 say where it is. For int the number sits in those 8 bytes; for embstr the pointer says "from here to there is the string"; for raw the pointer leads somewhere else, so maybe 19 boxes?**
+
+Mostly right. The big idea is exactly it: **the last 8 bytes of the card are "where", and the encoding decides what goes in them.** Three refinements:
+
+1. **The card (16) is always there. The note (3) isn't.** The note belongs to the *string*, so `int` has no note at all: just the 16-byte card. Only `embstr` and `raw` have the 3-byte note.
+2. **The first 8 bytes are "what it is + who uses it":** type, encoding and last-used time (4 bytes), plus the refcount (4 bytes).
+3. **For embstr, the pointer only says where the text *starts*.** How far it goes ("to there") comes from the note's length field. A pointer is one address, never a range.
+
+**The raw drawing for `SET bio <60 characters>`:** two separate blocks, not 19 boxes.
+
+```text
+block 1: the ID card (16 bytes → 16-byte class)
+[ what+uses (0–7) | where (8–15) ]
+                     │
+                     │  points to a different place in memory
+                     ▼
+block 2: the string (3 + 60 + 1 = 64 bytes → 64-byte class)
+[ note (0–2) ][ 60 characters (3–62) ][\0 (63)]
+```
+
+| | Blocks | Bytes | Trips to read the value |
+| --- | --- | --- | --- |
+| `int` (`30`) | 1 | 16 | 1 |
+| `embstr` (`hello`) | 1 | 25 → 32 slot | 1 |
+| `raw` (60 chars) | 2 | 16 + 64 = 80 | 2 |
+
+The same 20 bytes of overhead (16 + 3 + 1) are there in raw too. They're just split across two blocks, and that's what costs the extra `malloc`, the extra `free`, and the extra trip to memory.
+
+**Q: So 16 for "what and where", plus 3 for the string to point to where it is, makes 19. Where did one more byte go to make 20? And 64 is the chunk jemalloc gives back?**
+
+Yes, 64 is the slot jemalloc hands back (a size class, Step 4). Two small fixes:
+
+- **The 3 bytes don't point anywhere.** The *card's* "where" slot does the pointing. The 3-byte note just describes the text: its length, its room, and which kind of note it is.
+- **The missing 1 byte is the end marker:** one zero byte (`\0`) after the last letter. C code reads text until it hits a zero, so Redis always adds one, even though its own code uses the note's length instead.
+
+```text
+16 (card)  +  3 (note)  +  text  +  1 (end marker)  ≤  64 (jemalloc slot)
+                           text  ≤  64 − 20  =  44
+```
+
+### Step 8: How Java stores our value, and why our `embstr` is only a label
+
+In Redis, an `embstr` is **one chunk**: the ID card, the note, the text and the end marker all sit together in one jemalloc slot. In our Java version, `SET greeting naive` creates **three separate objects** on the heap, linked by references.
+
+These numbers are for a 64-bit HotSpot JVM with compressed references (the default when the heap is under 32 GB).
+
+**Rule 1: every Java object has a header.** Before any field, the JVM puts 12 bytes: an 8-byte *mark word* (locking, GC age, hash) and a 4-byte pointer to the object's class. Arrays add 4 more bytes for their length.
+
+**Rule 2: references are 4 bytes, not 8.** With *compressed oops*, the JVM stores references as 4-byte offsets that it multiplies by 8. That's why it can reach 32 GB with 4 bytes: 2^32 × 8.
+
+**Rule 3: every object rounds up to a multiple of 8.** This is the same alignment idea as Step 6. Unlike C, **the JVM picks the field order for you** and packs small fields into the gaps.
+
+**Object 1: our `RedisObject` record (32 bytes)**
+
+| Bytes | Field |
+| --- | --- |
+| 0–11 | Header |
+| 12–15 | `value` (reference to the String) |
+| 16–23 | `expiresAtMillis` (long) |
+| 24 | `typeEncoding` (byte) |
+| 25–31 | Padding |
+
+**Object 2: the `String` (24 bytes)**
+
+| Bytes | Field |
+| --- | --- |
+| 0–11 | Header |
+| 12–15 | `hash` (int, cached) |
+| 16–19 | `value` (reference to the byte array) |
+| 20 | `coder` (Latin-1 or UTF-16) |
+| 21 | `hashIsZero` |
+| 22–23 | Padding |
+
+**Object 3: the `byte[]` holding `naive` (24 bytes)**
+
+| Bytes | Field |
+| --- | --- |
+| 0–11 | Header |
+| 12–15 | Array length (5) |
+| 16–20 | `n a i v e` |
+| 21–23 | Padding |
+
+No end marker: Java stores the length, so it never needs a zero byte. And thanks to *compact strings* (Java 9+), Latin-1 text costs 1 byte per letter, not 2.
+
+**Side by side, for `naive`:**
+
+| | Redis `embstr` | Our Java version |
+| --- | --- | --- |
+| Pieces | 1 chunk | 3 objects |
+| Size | 16 + 3 + 5 + 1 = 25 → 32-byte slot | 32 + 24 + 24 = 80 bytes |
+| Hops to read the text | 1 | 3 (record → String → byte[]) |
+
+**So what does our `embstr` mean?** It's only a label. `TypeEncoding` decides `int`, `embstr` or `raw` with the same rules Redis uses, and `OBJECT ENCODING` reports it, but the memory layout is the same for all three. Java can't put one object's bytes *inside* another, so the "one chunk" trick isn't possible here.
+
+The same goes for `int`: Redis writes the number straight into the pointer slot, but we still keep a `String`. A boxed `Long` wouldn't help much, because it's an object too (16 bytes). Java's `Long.valueOf` caches only -128 to 127, a tiny version of Redis's shared integers 0–9999.
+
+**The JVM claws some speed back:**
+
+- **TLAB bump allocation (Step 3):** the three objects are created back-to-back, so they usually land next to each other in memory, often on the same cache line. We get some of `embstr`'s locality by accident.
+- **A compacting GC** slides live objects together, so fragmentation (Step 3) doesn't build up the way it can under malloc.
+- **Newer JVMs shrink headers.** Compact object headers (JDK 24+, `-XX:+UseCompactObjectHeaders`) cut the header to 8 bytes, and Project Valhalla's value classes aim to let objects be laid out inline, struct-style.
+
+**Why build it this way, then?** Our goal is to learn Redis's *behaviour*: the same rules, the same replies, the same edge cases (44 vs 45, `007`). To copy Redis's *memory layout*, we'd store values as raw `byte[]` or off-heap `ByteBuffer`s, which is a lot more work for a learning project.
+
+**Q: So the gist is that Java takes more memory than C?**
+
+Yes, for **small values**. The extra cost is a fixed amount *per object* (headers, references, padding), not per byte of data:
+
+| Value | Redis | Our Java version |
+| --- | --- | --- |
+| `naive` (5 bytes) | 32 | 80, about 2.5× |
+| 1 MB string | ~1 MB | ~1 MB + 56 bytes, about the same |
+
+Redis holds millions of tiny keys and values, so that per-object cost adds up. That's why real Redis fights for every byte, and why Java caches and databases often move data into raw `byte[]` or off-heap memory.
+
+What Java gets for the extra bytes: no manual `free`, no dangling pointers, and a compacting GC that prevents fragmentation.
+
+**Q: Are random eviction and approximated LRU the same thing, or different?**
+
+They're different answers to the same question: *when memory is full, which key goes?* They also come in this order for a reason:
+
+| | `allkeys-random` | Approximated LRU |
+| --- | --- | --- |
+| Picks | Any key, at random | The key unused for the longest time, roughly |
+| Needs | Nothing extra | A "last used" time on every key: the 24-bit `lru` field from Step 7 |
+| How | Grab a random key and delete it | Sample a few random keys, keep the oldest in a small pool, evict from the pool |
+
+Random comes first because it builds the setup both policies need: a setting that chooses the policy, and `INFO` to count keys. LRU then plugs a smarter picker into that same setup.
+
+## Lesson 14: INFO and allkeys-random eviction
+
+Lesson 9 evicted "whatever the `HashMap` iterator gives first". This lesson makes eviction a **policy you choose**, adds the first real policy, `allkeys-random`, and adds `INFO` so you can watch the key count from `redis-cli`.
+
+### Eviction becomes a setting
+
+`Config` now holds three knobs, and `Store` switches on the policy:
+
+| Setting | Value | Meaning |
+| --- | --- | --- |
+| `KEYS_LIMIT` | 100 | Evict when a new key would go past this |
+| `EVICTION_POLICY` | `ALLKEYS_RANDOM` | Which key to throw out (`SIMPLE_FIRST` still exists) |
+| `EVICTION_RATIO` | 0.40 | How much to throw out in one go: 40% of the limit |
+
+Approximated LRU (next lesson) will be a third value in the same enum. That's why this commit comes first: it builds the setup, and LRU just plugs into it.
+
+### Evicting in batches
+
+When the 101st key arrives, we don't delete one key. We delete `max(1, 100 × 0.40)` = **40 random keys**, then add the new one. If we evicted one at a time, every new key after the limit would pay for an eviction. Clearing 40 at once buys room for the next 40 writes. This is the same "amortize the work" idea as `ArrayList` growing by 1.5× instead of +1.
+
+The `max(1, …)` matters for tiny limits: 2 × 0.40 = 0.8 rounds down to 0, which would evict nothing and let the store grow past its limit.
+
+Real Redis evicts until memory is back under `maxmemory`, a key at a time, rather than by a fixed ratio. The ratio is DiceDB's simplification.
+
+### Picking a random key, again
+
+Go randomizes map iteration, so DiceDB just loops over the map. Java's `HashMap` order is fixed, so "first" would always pick the same bucket. We already had the answer from Lesson 8: the list-plus-index structure that gives an O(1) random key. It was called `ExpiringKeys`. Now it's renamed **`RandomKeySet`**, and `Store` keeps two of them:
+
+- `allKeys`: every key, for eviction
+- `expiringKeys`: keys with a TTL, for active expiry
+
+Every path that removes a key (DEL, passive expiry, active expiry, eviction) goes through one `remove()` method, which updates the map and both sets. One door out means the three can't drift apart.
+
+### INFO
+
+```
+> INFO
+# Keyspace
+db0:keys=71,expires=1,avg_ttl=0
+```
+
+It's one bulk string with `\r\n` line breaks inside. Redis's real `INFO` has many sections (server, clients, memory…). We only build `# Keyspace` for now.
+
+- **`keys`** is the map's size. Like Redis, this includes expired keys that haven't been cleaned up yet.
+- **`expires`** is the size of `expiringKeys`, so it's real. DiceDB hard-codes 0.
+- **`avg_ttl`** stays 0 for now.
+- **An empty server prints no `db0` line**, same as Redis.
+
+### Seeing it work
+
+Write 150 keys with a limit of 100. Keys 1–100 fill up. Key 101 evicts 40 (down to 60) and goes in (61). Key 140 brings it to 100 and evicts again. By key 150 there are 70 keys; adding one with a TTL makes `keys=71,expires=1`. `key150` is always there, because the new key is added after eviction. `key1` usually isn't.
+
+### Watching eviction live: Prometheus and Grafana
+
+Our server never talks to Prometheus. A standard tool sits in between and pretends to be a Redis client:
+
+```
+myredis :7379 ◀── INFO ── redis_exporter :9121 ◀── scrape every 1s ── Prometheus :9090 ◀── Grafana :3000
+```
+
+- **redis_exporter** sends `INFO`, reads `db0:keys=…,expires=…`, and serves it as the `redis_db_keys` and `redis_db_keys_expiring` metrics.
+- **Prometheus** pulls (scrapes) those metrics every second and stores them as a time series.
+- **Grafana** draws the series as a graph.
+
+On connect, the exporter also sends `CLIENT SETNAME` and `LATENCY LATEST`. We answer with **stubs** (`+OK` and an empty array), just like DiceDB, so it doesn't log errors. It also tries `CONFIG`, `SLOWLOG` and `COMMAND`, but treats those failures as optional.
+
+**The load tool**, `storm.StormSet`, is a Java port of DiceDB's `storm/set`. It opens 5 connections on virtual threads, and each sends `SET k<random> <n>` every 500 ms, so about 10 new keys a second.
+
+**What the graph shows, a sawtooth:**
+
+```
+10, 20, … 90, 95, 65, 75, 85, 95, 65, 75, 85, 95, 65 …
+```
+
+The count climbs by about 10 a second, hits the limit of 100, drops 40 in one go, and climbs again. You can *see* the batch eviction from this lesson.
+
+**Running it** (Homebrew's `prometheus` and `grafana`; `redis_exporter` isn't in Homebrew, so it's the release binary from GitHub):
+
+```
+java -cp target/classes com.myredis.Main
+monitoring/run.sh
+java -cp target/classes com.myredis.storm.StormSet
+```
+
+Then open `http://localhost:3000/d/myredis`. Grafana is provisioned from files: the Prometheus data source and the dashboard are in `monitoring/grafana`, so there's nothing to click through. The first start takes about a minute, because Grafana 13 downloads its Prometheus plugin.
+
+### Decisions
+
+| Decision | Why | DiceDB / Redis does |
+| --- | --- | --- |
+| Reuse the O(1) random-key set for all keys | Java `HashMap` order isn't random | DiceDB: Go's random map order |
+| Evict at least 1 key | A small limit × ratio can round down to 0 | DiceDB: also deletes at least 1, by loop shape |
+| `expires` reports the real count | We already track keys with a TTL | DiceDB: always 0 |
+| Added `CLIENT` and `LATENCY` stubs | `redis_exporter` sends them on every connect | Same as DiceDB |
+| Monitoring is provisioned from files | One script brings up exporter, Prometheus and Grafana with the dashboard ready | DiceDB: README commands, dashboard built by hand |
+
+**Q: Didn't DiceDB also hook this up to Prometheus and Grafana?**
+
+Yes, and that's the real reason this commit adds `INFO`. DiceDB doesn't talk to Prometheus itself. The README runs the standard **`redis_exporter`** pointed at port 7379:
+
+```
+DiceDB ◀── INFO, CLIENT, LATENCY… ── redis_exporter ◀── scrape /metrics ── Prometheus ◀── Grafana
+```
+
+The exporter believes it's talking to Redis. It sends `INFO` and turns `db0:keys=…` into a `redis_db_keys` metric. It also sends `CLIENT` and `LATENCY`, so DiceDB adds stubs that reply OK or an empty list, just to keep the exporter happy. A small load tool, `storm/set`, then fires random `SET`s from 5 connections, and the graph shows the key count climbing to the limit and dropping by 40% at each eviction: a sawtooth.
+
+We built it too: see "Watching eviction live" in Lesson 14.
+
 ## Coming next
 
 The next lessons follow DiceDB's commit order. Each one gets written up here once it's built.
 
 | Next lesson | DiceDB commit | The idea |
 | --- | --- | --- |
-| INFO and allkeys-random | 38f156a | Report key counts, and evict a random key instead of "first" |
 | Approximated LRU | a37c5f2 | Evict the least recently used key from a small random sample, the way Redis does it, instead of keeping a full LRU list |
 | Graceful shutdown | 0b848b8 | Catch Ctrl+C (SIGINT/SIGTERM), finish the current command, save, then exit |
 | Transactions | d284bd0 | `MULTI` / `EXEC` / `DISCARD`: queue commands and run them as one atomic block |
@@ -516,6 +1498,8 @@ Every choice where we did something different from DiceDB, or picked between rea
 
 | Lesson | Decision | Why | DiceDB / Redis does |
 | --- | --- | --- | --- |
+| 14 | Evict 40% of the limit at once, at least 1 key | Amortizes eviction; avoids rounding to 0 | DiceDB: same ratio. Redis: evicts until under `maxmemory` |
+| 14 | `RandomKeySet` (renamed `ExpiringKeys`) tracks all keys too | O(1) random key for eviction | DiceDB: Go's random map order |
 | 13 | An integer must round-trip exactly to get `int` | `007` and `+5` would come back as different bytes | Same as Redis (`string2ll`). DiceDB: Go's `ParseInt` accepts `+5` |
 | 13 | `INCR` on a non-number gives Redis's own error text | Clients match on it | DiceDB: "operation not permitted on this encoding" |
 | 13 | `INCR` checks for overflow | 2⁶³−1 + 1 must not wrap to a negative | DiceDB: wraps around silently |
@@ -529,7 +1513,7 @@ Every choice where we did something different from DiceDB, or picked between rea
 | 10 | Separate `IncompleteException` from protocol errors | Wait for more bytes vs drop garbage | Redis: same split inside its parser |
 | 10 | 16 MB query buffer limit | One client can't use up all the RAM | Redis: `client-query-buffer-limit` (1 GB default) |
 | 9 | Eviction counts keys (limit 5), not bytes | Easy to demo and test | Redis: `maxmemory` in bytes, default `noeviction` |
-| 8 | `ExpiringKeys` list + index map for O(1) random key | Java `HashMap` iteration isn't random | DiceDB: relies on Go's random map order |
+| 8 | `ExpiringKeys` (now `RandomKeySet`) list + index map for O(1) random key | Java `HashMap` iteration isn't random | DiceDB: relies on Go's random map order |
 | 8 | Event loop wakes on a timer even when idle | Expiry must run with no traffic | DiceDB: `EpollWait(-1)` only wakes on traffic |
 | 6 | Store an absolute deadline per value | One comparison to check; TTL is derived | Same idea as Redis |
 | 6 | Inject `InstantSource` and `RandomGenerator` | Time and randomness are testable | DiceDB: calls the real clock directly |
