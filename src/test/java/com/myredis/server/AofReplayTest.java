@@ -2,6 +2,7 @@ package com.myredis.server;
 
 import com.myredis.core.Aof;
 import com.myredis.core.Eval;
+import com.myredis.core.EvictionPolicy;
 import com.myredis.core.ManualClock;
 import com.myredis.core.Store;
 import org.junit.jupiter.api.Test;
@@ -70,7 +71,7 @@ class AofReplayTest {
     }
 
     private RequestHandler handlerFor(Path file) {
-        Store store = new Store(clock, new Random(42), Integer.MAX_VALUE);
+        Store store = new Store(clock, new Random(42), Integer.MAX_VALUE, EvictionPolicy.ALLKEYS_RANDOM, 0.40);
         Aof aof = new Aof(file);
         return new RequestHandler(store, new Eval(store, clock, aof), aof);
     }

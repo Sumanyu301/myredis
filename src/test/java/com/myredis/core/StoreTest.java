@@ -2,7 +2,9 @@ package com.myredis.core;
 
 import org.junit.jupiter.api.Test;
 
+import java.util.HashSet;
 import java.util.Random;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -13,7 +15,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class StoreTest {
 
     private final ManualClock clock = new ManualClock();
-    private final Store store = new Store(clock, new Random(42), Integer.MAX_VALUE);
+    private final Store store = new Store(clock, new Random(42), Integer.MAX_VALUE, EvictionPolicy.ALLKEYS_RANDOM, 0.40);
 
     @Test
     void readingAnExpiredKeyRemovesItFromMemory() {
@@ -113,7 +115,7 @@ class StoreTest {
 
     @Test
     void addingAKeyPastTheLimitEvictsOneExistingKey() {
-        Store limited = new Store(clock, new Random(42), 3);
+        Store limited = new Store(clock, new Random(42), 3, EvictionPolicy.SIMPLE_FIRST, 0.40);
         limited.put("a", persistent());
         limited.put("b", persistent());
         limited.put("c", persistent());
@@ -126,7 +128,7 @@ class StoreTest {
 
     @Test
     void overwritingAnExistingKeyAtTheLimitEvictsNothing() {
-        Store limited = new Store(clock, new Random(42), 2);
+        Store limited = new Store(clock, new Random(42), 2, EvictionPolicy.SIMPLE_FIRST, 0.40);
         limited.put("a", persistent());
         limited.put("b", persistent());
 
@@ -138,13 +140,65 @@ class StoreTest {
 
     @Test
     void evictedKeyWithExpiryLeavesActiveExpiryToo() {
-        Store limited = new Store(clock, new Random(42), 1);
+        Store limited = new Store(clock, new Random(42), 1, EvictionPolicy.ALLKEYS_RANDOM, 0.40);
         limited.put("old", expiringIn(1_000));
         limited.put("new", persistent());
         clock.advanceMillis(1_000);
 
         assertEquals(0, limited.deleteExpiredKeys());
         assertEquals(1, limited.size());
+    }
+
+    @Test
+    void randomEvictionRemovesTheRatioOfTheLimitInOneGo() {
+        Store limited = new Store(clock, new Random(42), 10, EvictionPolicy.ALLKEYS_RANDOM, 0.40);
+        for (int i = 0; i < 10; i++) {
+            limited.put("k" + i, persistent());
+        }
+
+        limited.put("new", persistent());
+
+        assertEquals(7, limited.size());
+        assertNotNull(limited.get("new"));
+    }
+
+    @Test
+    void randomEvictionAlwaysRemovesAtLeastOneKey() {
+        Store limited = new Store(clock, new Random(42), 2, EvictionPolicy.ALLKEYS_RANDOM, 0.40);
+        limited.put("a", persistent());
+        limited.put("b", persistent());
+
+        limited.put("c", persistent());
+
+        assertEquals(2, limited.size());
+        assertNotNull(limited.get("c"));
+    }
+
+    @Test
+    void randomEvictionPicksDifferentKeysThanSimpleFirst() {
+        Set<String> survivorsPerSeed = new HashSet<>();
+        for (int seed = 0; seed < 5; seed++) {
+            Store limited = new Store(clock, new Random(seed), 10, EvictionPolicy.ALLKEYS_RANDOM, 0.40);
+            for (int i = 0; i < 10; i++) {
+                limited.put("k" + i, persistent());
+            }
+            limited.put("new", persistent());
+            StringBuilder survivors = new StringBuilder();
+            limited.forEachLive((key, object) -> survivors.append(key).append(' '));
+            survivorsPerSeed.add(survivors.toString());
+        }
+
+        assertTrue(survivorsPerSeed.size() > 1);
+    }
+
+    @Test
+    void expiringKeyCountTracksOnlyKeysWithATtl() {
+        store.put("a", persistent());
+        store.put("b", expiringIn(1_000));
+        assertEquals(1, store.expiringKeyCount());
+
+        store.put("b", persistent());
+        assertEquals(0, store.expiringKeyCount());
     }
 
     private RedisObject expiringIn(long millis) {

@@ -16,7 +16,7 @@ class EvalTest {
     static Path aofDir;
 
     private final ManualClock clock = new ManualClock();
-    private final Eval eval = new Eval(new Store(clock, new Random(42), Integer.MAX_VALUE), clock, new Aof(aofDir.resolve("eval.aof")));
+    private final Eval eval = new Eval(new Store(clock, new Random(42), Integer.MAX_VALUE, EvictionPolicy.ALLKEYS_RANDOM, 0.40), clock, new Aof(aofDir.resolve("eval.aof")));
 
     @Test
     void pingWithoutArgsRepliesPong() {
@@ -249,6 +249,25 @@ class EvalTest {
         eval("SET", "counter", "1", "EX", "100");
         eval("INCR", "counter");
         assertEquals(":100\r\n", eval("TTL", "counter"));
+    }
+
+    @Test
+    void infoOnAnEmptyServerShowsOnlyTheKeyspaceHeader() {
+        assertEquals("$12\r\n# Keyspace\r\n\r\n", eval("INFO"));
+    }
+
+    @Test
+    void infoCountsKeysAndKeysWithExpiry() {
+        eval("SET", "a", "1");
+        eval("SET", "b", "2", "EX", "100");
+        String body = "# Keyspace\r\ndb0:keys=2,expires=1,avg_ttl=0\r\n";
+        assertEquals("$" + body.length() + "\r\n" + body + "\r\n", eval("INFO"));
+    }
+
+    @Test
+    void clientAndLatencyAreStubsForMonitoringTools() {
+        assertEquals("+OK\r\n", eval("CLIENT", "SETNAME", "redis_exporter"));
+        assertEquals("*0\r\n", eval("LATENCY", "LATEST"));
     }
 
     private String eval(String cmd, String... args) {

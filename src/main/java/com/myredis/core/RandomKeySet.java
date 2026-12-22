@@ -6,7 +6,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.random.RandomGenerator;
 
-final class ExpiringKeys {
+final class RandomKeySet {
 
     private final List<String> keys = new ArrayList<>();
     private final Map<String, Integer> positions = new HashMap<>();

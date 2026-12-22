@@ -30,7 +30,7 @@ final class RequestHandler {
 
     static RequestHandler withSystemClock() {
         InstantSource clock = InstantSource.system();
-        Store store = new Store(clock, RandomGenerator.getDefault(), Config.KEYS_LIMIT);
+        Store store = new Store(clock, RandomGenerator.getDefault(), Config.KEYS_LIMIT, Config.EVICTION_POLICY, Config.EVICTION_RATIO);
         Aof aof = new Aof(Path.of(Config.AOF_FILE));
         return new RequestHandler(store, new Eval(store, clock, aof), aof);
     }

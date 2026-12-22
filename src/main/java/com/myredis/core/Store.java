@@ -14,22 +14,28 @@ public final class Store {
     static final long ACTIVE_EXPIRY_TIME_BUDGET_MILLIS = 25;
 
     private final Map<String, RedisObject> data = new HashMap<>();
-    private final ExpiringKeys expiringKeys = new ExpiringKeys();
+    private final RandomKeySet allKeys = new RandomKeySet();
+    private final RandomKeySet expiringKeys = new RandomKeySet();
     private final InstantSource clock;
     private final RandomGenerator random;
     private final int keysLimit;
+    private final EvictionPolicy evictionPolicy;
+    private final double evictionRatio;
 
-    public Store(InstantSource clock, RandomGenerator random, int keysLimit) {
+    public Store(InstantSource clock, RandomGenerator random, int keysLimit, EvictionPolicy evictionPolicy, double evictionRatio) {
         this.clock = clock;
         this.random = random;
         this.keysLimit = keysLimit;
+        this.evictionPolicy = evictionPolicy;
+        this.evictionRatio = evictionRatio;
     }
 
     public void put(String key, RedisObject object) {
         if (!data.containsKey(key) && data.size() >= keysLimit) {
-            evictFirst();
+            evict();
         }
         data.put(key, object);
+        allKeys.add(key);
         if (object.hasExpiry()) {
             expiringKeys.add(key);
         } else {
@@ -56,6 +62,10 @@ public final class Store {
 
     public int size() {
         return data.size();
+    }
+
+    public int expiringKeyCount() {
+        return expiringKeys.size();
     }
 
     public void forEachLive(BiConsumer<String, RedisObject> action) {
@@ -90,6 +100,20 @@ public final class Store {
         return totalDeleted;
     }
 
+    private void evict() {
+        switch (evictionPolicy) {
+            case SIMPLE_FIRST -> evictFirst();
+            case ALLKEYS_RANDOM -> evictAllKeysRandom();
+        }
+    }
+
+    private void evictAllKeysRandom() {
+        int toEvict = Math.max(1, (int) (keysLimit * evictionRatio));
+        for (int i = 0; i < toEvict && allKeys.size() > 0; i++) {
+            remove(allKeys.randomKey(random));
+        }
+    }
+
     private void evictFirst() {
         Iterator<String> keys = data.keySet().iterator();
         if (keys.hasNext()) {
@@ -99,6 +123,7 @@ public final class Store {
 
     private void remove(String key) {
         data.remove(key);
+        allKeys.remove(key);
         expiringKeys.remove(key);
     }
 }

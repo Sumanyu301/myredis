@@ -32,6 +32,9 @@ public final class Eval {
             case "BGREWRITEAOF" -> evalBgRewriteAof();
             case "INCR" -> evalIncr(cmd.args());
             case "OBJECT" -> evalObject(cmd.args());
+            case "INFO" -> evalInfo();
+            case "CLIENT" -> Resp.encode("OK", true);
+            case "LATENCY" -> Resp.encodeArray(List.of());
             default -> Resp.encodeError("ERR unknown command '" + cmd.cmd() + "'");
         };
     }
@@ -204,6 +207,16 @@ public final class Eval {
             return Resp.encodeNil();
         }
         return Resp.encode(TypeEncoding.encodingName(object.typeEncoding()), false);
+    }
+
+    private byte[] evalInfo() {
+        StringBuilder info = new StringBuilder("# Keyspace\r\n");
+        if (store.size() > 0) {
+            info.append("db0:keys=").append(store.size())
+                    .append(",expires=").append(store.expiringKeyCount())
+                    .append(",avg_ttl=0\r\n");
+        }
+        return Resp.encode(info.toString(), false);
     }
 
     private long deadlineAfterSeconds(long seconds) {
