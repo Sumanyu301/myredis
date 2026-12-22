@@ -1,0 +1,7 @@
+apiVersion: 1
+
+providers:
+  - name: myredis
+    type: file
+    options:
+      path: ${MYREDIS_DASHBOARDS}

@@ -1,0 +1,29 @@
+{
+  "uid": "myredis",
+  "title": "myredis",
+  "refresh": "1s",
+  "time": { "from": "now-5m", "to": "now" },
+  "schemaVersion": 39,
+  "panels": [
+    {
+      "id": 1,
+      "type": "timeseries",
+      "title": "Keys in db0",
+      "gridPos": { "x": 0, "y": 0, "w": 16, "h": 10 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [
+        { "refId": "A", "expr": "redis_db_keys{db=\"db0\"}", "legendFormat": "keys" },
+        { "refId": "B", "expr": "redis_db_keys_expiring{db=\"db0\"}", "legendFormat": "keys with a TTL" }
+      ],
+      "fieldConfig": { "defaults": { "min": 0, "custom": { "lineInterpolation": "stepAfter" } }, "overrides": [] }
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Server up",
+      "gridPos": { "x": 16, "y": 0, "w": 8, "h": 10 },
+      "datasource": { "type": "prometheus", "uid": "prometheus" },
+      "targets": [ { "refId": "A", "expr": "redis_up" } ]
+    }
+  ]
+}
