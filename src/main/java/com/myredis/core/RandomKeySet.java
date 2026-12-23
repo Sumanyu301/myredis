@@ -35,6 +35,10 @@ final class RandomKeySet {
         return keys.get(random.nextInt(keys.size()));
     }
 
+    String keyAt(int index) {
+        return keys.get(index);
+    }
+
     int size() {
         return keys.size();
     }

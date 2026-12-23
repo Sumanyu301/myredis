@@ -104,7 +104,7 @@ public final class Eval {
         if (args.size() != 1) {
             return wrongNumberOfArguments("ttl");
         }
-        RedisObject object = store.get(args.get(0));
+        RedisObject object = store.peek(args.get(0));
         if (object == null) {
             return Resp.encodeInteger(TTL_KEY_MISSING);
         }
@@ -196,15 +196,19 @@ public final class Eval {
             return wrongNumberOfArguments("object");
         }
         String subcommand = args.get(0).toUpperCase(Locale.ROOT);
-        if (!subcommand.equals("ENCODING")) {
+        if (!subcommand.equals("ENCODING") && !subcommand.equals("IDLETIME")) {
             return Resp.encodeError("ERR unknown subcommand '" + args.get(0) + "'. Try OBJECT HELP.");
         }
         if (args.size() != 2) {
-            return wrongNumberOfArguments("object|encoding");
+            return wrongNumberOfArguments("object|" + subcommand.toLowerCase(Locale.ROOT));
         }
-        RedisObject object = store.get(args.get(1));
+        String key = args.get(1);
+        RedisObject object = store.peek(key);
         if (object == null) {
             return Resp.encodeNil();
+        }
+        if (subcommand.equals("IDLETIME")) {
+            return Resp.encodeInteger(store.idleSeconds(key));
         }
         return Resp.encode(TypeEncoding.encodingName(object.typeEncoding()), false);
     }

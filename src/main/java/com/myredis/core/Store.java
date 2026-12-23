@@ -12,10 +12,13 @@ public final class Store {
     static final int SAMPLE_SIZE = 20;
     static final double RESAMPLE_IF_EXPIRED_FRACTION_AT_LEAST = 0.25;
     static final long ACTIVE_EXPIRY_TIME_BUDGET_MILLIS = 25;
+    static final int LRU_SAMPLES = 5;
+    static final int EVICTION_POOL_SIZE = 16;
 
     private final Map<String, RedisObject> data = new HashMap<>();
     private final RandomKeySet allKeys = new RandomKeySet();
     private final RandomKeySet expiringKeys = new RandomKeySet();
+    private final EvictionPool evictionPool = new EvictionPool(EVICTION_POOL_SIZE);
     private final InstantSource clock;
     private final RandomGenerator random;
     private final int keysLimit;
@@ -34,6 +37,8 @@ public final class Store {
         if (!data.containsKey(key) && data.size() >= keysLimit) {
             evict();
         }
+        object.touch(nowStamp());
+        evictionPool.forget(key);
         data.put(key, object);
         allKeys.add(key);
         if (object.hasExpiry()) {
@@ -44,6 +49,15 @@ public final class Store {
     }
 
     public RedisObject get(String key) {
+        RedisObject object = peek(key);
+        if (object != null) {
+            object.touch(nowStamp());
+            evictionPool.forget(key);
+        }
+        return object;
+    }
+
+    public RedisObject peek(String key) {
         RedisObject object = data.get(key);
         if (object != null && object.isExpiredAt(clock.millis())) {
             remove(key);
@@ -52,8 +66,12 @@ public final class Store {
         return object;
     }
 
+    public int idleSeconds(String key) {
+        return LruClock.idleSeconds(nowStamp(), data.get(key).lastAccessedStamp());
+    }
+
     public boolean delete(String key) {
-        if (get(key) == null) {
+        if (peek(key) == null) {
             return false;
         }
         remove(key);
@@ -104,7 +122,41 @@ public final class Store {
         switch (evictionPolicy) {
             case SIMPLE_FIRST -> evictFirst();
             case ALLKEYS_RANDOM -> evictAllKeysRandom();
+            case ALLKEYS_LRU -> evictAllKeysLru();
         }
+    }
+
+    private void evictAllKeysLru() {
+        int toEvict = Math.max(1, (int) (keysLimit * evictionRatio));
+        for (int i = 0; i < toEvict && allKeys.size() > 0; i++) {
+            sampleIntoEvictionPool();
+            String idlest = evictionPool.popIdlest();
+            if (idlest == null) {
+                return;
+            }
+            remove(idlest);
+        }
+    }
+
+    private void sampleIntoEvictionPool() {
+        int now = nowStamp();
+        if (allKeys.size() <= LRU_SAMPLES) {
+            for (int i = 0; i < allKeys.size(); i++) {
+                offerToEvictionPool(allKeys.keyAt(i), now);
+            }
+            return;
+        }
+        for (int i = 0; i < LRU_SAMPLES; i++) {
+            offerToEvictionPool(allKeys.randomKey(random), now);
+        }
+    }
+
+    private void offerToEvictionPool(String key, int now) {
+        evictionPool.offer(key, data.get(key).lastAccessedStamp(), now);
+    }
+
+    private int nowStamp() {
+        return LruClock.stamp(clock.millis());
     }
 
     private void evictAllKeysRandom() {
@@ -125,5 +177,6 @@ public final class Store {
         data.remove(key);
         allKeys.remove(key);
         expiringKeys.remove(key);
+        evictionPool.forget(key);
     }
 }

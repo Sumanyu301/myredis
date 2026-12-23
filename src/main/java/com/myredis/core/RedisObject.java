@@ -1,11 +1,42 @@
 package com.myredis.core;
 
-public record RedisObject(String value, long expiresAtMillis, byte typeEncoding) {
+public final class RedisObject {
 
     public static final long NO_EXPIRY = -1;
 
+    private final String value;
+    private final long expiresAtMillis;
+    private final byte typeEncoding;
+    private int lastAccessedStamp;
+
+    public RedisObject(String value, long expiresAtMillis, byte typeEncoding) {
+        this.value = value;
+        this.expiresAtMillis = expiresAtMillis;
+        this.typeEncoding = typeEncoding;
+    }
+
     public RedisObject(String value, long expiresAtMillis) {
         this(value, expiresAtMillis, TypeEncoding.forString(value));
+    }
+
+    public String value() {
+        return value;
+    }
+
+    public long expiresAtMillis() {
+        return expiresAtMillis;
+    }
+
+    public byte typeEncoding() {
+        return typeEncoding;
+    }
+
+    public int lastAccessedStamp() {
+        return lastAccessedStamp;
+    }
+
+    void touch(int stamp) {
+        lastAccessedStamp = stamp;
     }
 
     public boolean hasExpiry() {
