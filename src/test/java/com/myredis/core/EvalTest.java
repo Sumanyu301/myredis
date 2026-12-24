@@ -284,6 +284,13 @@ class EvalTest {
         assertEquals("$-1\r\n", eval("OBJECT", "IDLETIME", "missing"));
     }
 
+    @Test
+    void debugSleepBlocksThenRepliesOk() {
+        assertEquals("+OK\r\n", eval("DEBUG", "SLEEP", "0"));
+        assertEquals("-ERR value is not a valid float\r\n", eval("DEBUG", "SLEEP", "soon"));
+        assertEquals("-ERR unknown subcommand 'NAP'. Try DEBUG HELP.\r\n", eval("DEBUG", "NAP"));
+    }
+
     private String eval(String cmd, String... args) {
         return new String(eval.evalAndRespond(new RedisCmd(cmd, List.of(args))), UTF_8);
     }
