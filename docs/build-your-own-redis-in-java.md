@@ -1773,13 +1773,75 @@ The server waited the full 3 s, answered `OK`, and only then saved and exited. O
 | The hook waits on a latch, up to 30 s | The JVM exits when the hooks return | Redis: `shutdown-timeout` (10 s default) for replicas |
 | `DEBUG SLEEP`, not `SLEEP` | That's the real Redis command | DiceDB: custom `SLEEP` |
 
+## Lesson 17: Transactions (MULTI / EXEC / DISCARD)
+
+A transaction lets one client bundle several commands so they run **together, with nobody else's commands in between**:
+
+```
+> MULTI          → OK
+> SET balance 100 → QUEUED
+> INCR balance    → QUEUED
+> EXEC            → 1) OK
+                    2) (integer) 101
+```
+
+- **`MULTI`** switches this connection into queuing mode.
+- Each command after it is **checked and queued**, not run. The reply is `+QUEUED`.
+- **`EXEC`** runs the whole queue back to back and replies with **one array** holding every result.
+- **`DISCARD`** throws the queue away.
+
+### Why it's isolated for free
+
+`EXEC` runs every queued command inside one call, on the one event loop thread (Lesson 5). No other client's command can run until the whole batch is done, so there are no locks and nothing to coordinate. In the live test, a second `redis-cli` doing `GET balance` while the first was still queuing got `(nil)`: nothing had run yet.
+
+### Per-connection state
+
+Until now, the only per-client state was the `QueryBuffer` (Lesson 10). A transaction belongs to **one connection**, so the selector key's attachment became a small record:
+
+```java
+record Connection(QueryBuffer buffer, Transaction transaction)
+```
+
+`Transaction` holds three things: `active` (are we inside MULTI?), `aborted` (did a queuing mistake happen?), and the queued commands. When a client disconnects, its `Connection` is dropped, and an unfinished transaction goes with it.
+
+### Two kinds of errors, two behaviours
+
+| When | Example | What happens |
+| --- | --- | --- |
+| **While queuing** | Unknown command, or wrong number of arguments | The error is returned right away, the transaction is marked aborted, and `EXEC` replies `-EXECABORT Transaction discarded because of previous errors.` **Nothing runs.** |
+| **While running** | `INCR` on `"hello"` | That one reply in the array is an error. **The other commands still run.** |
+
+**There's no rollback.** Redis says so on purpose: a runtime error in a transaction is a programming bug (wrong type), and supporting rollback would cost speed and simplicity on every write.
+
+To catch queuing mistakes, we need to know a command's argument count *without running it*. Real Redis has a **command table** with each command's **arity**, and we added a tiny one (`CommandTable`). Arity counts the command name too: `GET` is `2` (exactly 2 words), and `SET` is `-3` (at least 3). A negative number means "at least".
+
+### Edge cases (copied from Redis)
+
+- `EXEC` / `DISCARD` without `MULTI` → `ERR EXEC without MULTI` / `ERR DISCARD without MULTI`
+- `MULTI` inside `MULTI` → `ERR MULTI calls can not be nested`. The transaction stays open.
+- An empty `MULTI` then `EXEC` → `*0` (an empty array)
+
+### Not yet: WATCH
+
+Transactions alone can't do "read a value, decide, then write". The read happens *before* `MULTI`, and another client can change the key in between. Redis solves this with **`WATCH`**, optimistic locking: if a watched key changes before `EXEC`, the whole transaction is cancelled and the client retries. That's a later lesson.
+
+### Decisions
+
+| Decision | Why | DiceDB / Redis does |
+| --- | --- | --- |
+| Queue-time checks via a command table | Catch typos before anything runs | Same as Redis. DiceDB: queues anything |
+| `EXECABORT` after a queuing error | A half-valid batch should never run | Same as Redis. DiceDB: not handled |
+| No rollback on runtime errors | Match Redis semantics | Same as Redis and DiceDB |
+| `Connection` record as the selector attachment | Per-client buffer + transaction in one place | DiceDB: a `Client` struct with `cqueue` and `isTxn` |
+
 ## Coming next
 
 The next lessons follow DiceDB's commit order. Each one gets written up here once it's built.
 
 | Next lesson | DiceDB commit | The idea |
 | --- | --- | --- |
-| Transactions | d284bd0 | `MULTI` / `EXEC` / `DISCARD`: queue commands and run them as one atomic block |
+| WATCH | later | Optimistic locking: cancel a transaction if a watched key changed |
+| Background AOF rewrite | cc5fd95 | Move `BGREWRITEAOF` off the event loop thread |
 
 ## Decision log
 
@@ -1787,6 +1849,7 @@ Every choice where we did something different from DiceDB, or picked between rea
 
 | Lesson | Decision | Why | DiceDB / Redis does |
 | --- | --- | --- | --- |
+| 17 | Command table with arity; queuing errors make EXEC abort | Never run a half-valid batch | Same as Redis. DiceDB: queues anything |
 | 16 | Shutdown hook only sets a flag; the event loop saves and exits | One thread owns the store, so no locks | Same as Redis. DiceDB: atomic status + spin-wait |
 | 15 | Sample 5 keys into a 16-slot pool, one round per eviction | Near-LRU quality with no extra memory per key | Same as Redis. DiceDB: one sample per batch |
 | 15 | `RedisObject` became a class with a mutable LRU stamp | Reads update the stamp in place | Redis: `robj->lru` updated in place |

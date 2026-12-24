@@ -1,5 +1,6 @@
 package com.myredis.server;
 
+import com.myredis.core.Transaction;
 import org.junit.jupiter.api.Test;
 
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -63,9 +64,26 @@ class RequestHandlerTest {
         assertEquals("+PONG\r\n+PONG\r\n", receive("\r\n*1\r\n$4\r\nPING\r\n\r\n*1\r\n$4\r\nPING\r\n"));
     }
 
+    @Test
+    void eachConnectionHasItsOwnTransaction() {
+        Transaction first = new Transaction();
+        Transaction second = new Transaction();
+        QueryBuffer secondBuffer = new QueryBuffer();
+
+        assertEquals("+OK\r\n", receive("*1\r\n$5\r\nMULTI\r\n", buffer, first));
+        assertEquals("+QUEUED\r\n", receive("*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n", buffer, first));
+        assertEquals("+OK\r\n", receive("*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nz\r\n", secondBuffer, second));
+    }
+
     private String receive(String chunk) {
         byte[] bytes = chunk.getBytes(UTF_8);
         buffer.append(bytes, bytes.length);
         return new String(handler.handle(buffer), UTF_8);
+    }
+
+    private String receive(String chunk, QueryBuffer target, Transaction transaction) {
+        byte[] bytes = chunk.getBytes(UTF_8);
+        target.append(bytes, bytes.length);
+        return new String(handler.handle(target, transaction), UTF_8);
     }
 }

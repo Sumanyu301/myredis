@@ -141,7 +141,7 @@ public class AsyncTcpServer {
                 return;
             }
             client.configureBlocking(false);
-            client.register(selector, SelectionKey.OP_READ, new QueryBuffer());
+            client.register(selector, SelectionKey.OP_READ, new Connection());
             concurrentClients++;
             System.out.println("Client connected from " + client.getRemoteAddress()
                     + " (concurrent clients: " + concurrentClients + ")");
@@ -163,14 +163,15 @@ public class AsyncTcpServer {
                 return;
             }
 
-            QueryBuffer pending = (QueryBuffer) key.attachment();
+            Connection connection = (Connection) key.attachment();
+            QueryBuffer pending = connection.buffer();
             pending.append(readBuffer.array(), n);
             if (pending.size() > RequestHandler.MAX_QUERY_BUFFER_BYTES) {
                 writeFully(client, RequestHandler.queryBufferLimitReply());
                 disconnect(key);
                 return;
             }
-            writeFully(client, handler.handle(pending));
+            writeFully(client, handler.handle(pending, connection.transaction()));
         } catch (IOException e) {
             disconnect(key);
         }

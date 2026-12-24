@@ -45,12 +45,13 @@ Port **7379**, so it never clashes with a real Redis on 6379.
 | **Eviction** | `allkeys-random` and **approximated LRU**: a 24-bit clock per key, sampling 5 keys into a 16-slot eviction pool |
 | **Persistence** | AOF rewrite (`BGREWRITEAOF`), written to a temp file, fsynced and atomically renamed, then replayed on startup |
 | **Object encodings** | `int` / `embstr` / `raw`, decided the way Redis does (44 bytes, and we know why) |
+| **Transactions** | `MULTI` / `EXEC` / `DISCARD` with a per-connection queue. Queuing mistakes abort with `EXECABORT`, and there's no rollback, just like Redis |
 | **Graceful shutdown** | Ctrl+C or SIGTERM: finish the current command, save to the AOF, close clients, exit |
 | **Monitoring** | `INFO` keyspace stats, scraped by `redis_exporter` into Prometheus and graphed in Grafana |
 
 ## 📜 Commands
 
-`PING` · `ECHO` · `SET` (with `EX`, `PXAT`) · `GET` · `DEL` · `EXPIRE` · `TTL` · `INCR` · `INFO` · `OBJECT ENCODING` · `OBJECT IDLETIME` · `BGREWRITEAOF` · `DEBUG SLEEP` · `CLIENT` / `LATENCY` (stubs for monitoring tools)
+`PING` · `ECHO` · `SET` (with `EX`, `PXAT`) · `GET` · `DEL` · `EXPIRE` · `TTL` · `INCR` · `INFO` · `OBJECT ENCODING` · `OBJECT IDLETIME` · `MULTI` · `EXEC` · `DISCARD` · `BGREWRITEAOF` · `DEBUG SLEEP` · `CLIENT` / `LATENCY` (stubs for monitoring tools)
 
 ## 🏗️ How it fits together
 

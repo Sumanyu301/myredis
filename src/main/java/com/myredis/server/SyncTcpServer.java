@@ -43,7 +43,8 @@ public class SyncTcpServer {
         InputStream in = client.getInputStream();
         OutputStream out = client.getOutputStream();
         byte[] chunk = new byte[RequestHandler.READ_CHUNK_BYTES];
-        QueryBuffer pending = new QueryBuffer();
+        Connection connection = new Connection();
+        QueryBuffer pending = connection.buffer();
 
         for (int n = in.read(chunk); n != -1; n = in.read(chunk)) {
             pending.append(chunk, n);
@@ -51,7 +52,7 @@ public class SyncTcpServer {
                 out.write(RequestHandler.queryBufferLimitReply());
                 return;
             }
-            out.write(handler.handle(pending));
+            out.write(handler.handle(pending, connection.transaction()));
         }
     }
 }
