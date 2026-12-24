@@ -1,6 +1,8 @@
 package com.myredis.core;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.time.InstantSource;
 import java.util.List;
 import java.util.Locale;
@@ -20,6 +22,62 @@ public final class Eval {
         this.aof = aof;
     }
 
+    public byte[] evalAndRespond(RedisCmd cmd, Transaction transaction) {
+        return switch (cmd.cmd()) {
+            case "MULTI" -> evalMulti(transaction);
+            case "EXEC" -> evalExec(transaction);
+            case "DISCARD" -> evalDiscard(transaction);
+            default -> transaction.isActive() ? queue(cmd, transaction) : evalAndRespond(cmd);
+        };
+    }
+
+    private byte[] evalMulti(Transaction transaction) {
+        if (transaction.isActive()) {
+            return Resp.encodeError("ERR MULTI calls can not be nested");
+        }
+        transaction.begin();
+        return Resp.encode("OK", true);
+    }
+
+    private byte[] queue(RedisCmd cmd, Transaction transaction) {
+        if (!CommandTable.exists(cmd.cmd())) {
+            transaction.abort();
+            return unknownCommand(cmd);
+        }
+        if (!CommandTable.hasValidArity(cmd)) {
+            transaction.abort();
+            return wrongNumberOfArguments(cmd.cmd().toLowerCase(Locale.ROOT));
+        }
+        transaction.queue(cmd);
+        return Resp.encode("QUEUED", true);
+    }
+
+    private byte[] evalExec(Transaction transaction) {
+        if (!transaction.isActive()) {
+            return Resp.encodeError("ERR EXEC without MULTI");
+        }
+        boolean aborted = transaction.isAborted();
+        List<RedisCmd> queued = transaction.queued();
+        transaction.reset();
+        if (aborted) {
+            return Resp.encodeError("EXECABORT Transaction discarded because of previous errors.");
+        }
+        ByteArrayOutputStream replies = new ByteArrayOutputStream();
+        replies.writeBytes(("*" + queued.size() + "\r\n").getBytes(StandardCharsets.ISO_8859_1));
+        for (RedisCmd cmd : queued) {
+            replies.writeBytes(evalAndRespond(cmd));
+        }
+        return replies.toByteArray();
+    }
+
+    private byte[] evalDiscard(Transaction transaction) {
+        if (!transaction.isActive()) {
+            return Resp.encodeError("ERR DISCARD without MULTI");
+        }
+        transaction.reset();
+        return Resp.encode("OK", true);
+    }
+
     public byte[] evalAndRespond(RedisCmd cmd) {
         return switch (cmd.cmd()) {
             case "PING" -> evalPing(cmd.args());
@@ -36,7 +94,7 @@ public final class Eval {
             case "CLIENT" -> Resp.encode("OK", true);
             case "LATENCY" -> Resp.encodeArray(List.of());
             case "DEBUG" -> evalDebug(cmd.args());
-            default -> Resp.encodeError("ERR unknown command '" + cmd.cmd() + "'");
+            default -> unknownCommand(cmd);
         };
     }
 
@@ -250,6 +308,10 @@ public final class Eval {
 
     private long deadlineAfterSeconds(long seconds) {
         return Math.addExact(clock.millis(), Math.multiplyExact(seconds, 1000));
+    }
+
+    private static byte[] unknownCommand(RedisCmd cmd) {
+        return Resp.encodeError("ERR unknown command '" + cmd.cmd() + "'");
     }
 
     private static byte[] wrongNumberOfArguments(String command) {
