@@ -6,6 +6,7 @@ import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 
 import static java.nio.file.StandardCopyOption.ATOMIC_MOVE;
@@ -24,7 +25,11 @@ public final class Aof {
 
     public void rewrite(Store store) throws IOException {
         ByteArrayOutputStream commands = new ByteArrayOutputStream();
-        store.forEachLive((key, object) -> commands.writeBytes(Resp.encodeArray(setCommand(key, object))));
+        store.forEachLive((key, object) -> {
+            for (List<String> command : rebuildCommands(key, object)) {
+                commands.writeBytes(Resp.encodeArray(command));
+            }
+        });
 
         Path temp = path.resolveSibling(path.getFileName() + ".tmp");
         try (FileChannel channel = FileChannel.open(temp, CREATE, WRITE, TRUNCATE_EXISTING)) {
@@ -39,6 +44,20 @@ public final class Aof {
 
     public byte[] read() throws IOException {
         return Files.exists(path) ? Files.readAllBytes(path) : new byte[0];
+    }
+
+    private static List<List<String>> rebuildCommands(String key, RedisObject object) {
+        if (!object.isList()) {
+            return List.of(setCommand(key, object));
+        }
+        List<String> push = new ArrayList<>();
+        push.add("RPUSH");
+        push.add(key);
+        push.addAll(object.list().values());
+        if (!object.hasExpiry()) {
+            return List.of(push);
+        }
+        return List.of(push, List.of("PEXPIREAT", key, Long.toString(object.expiresAtMillis())));
     }
 
     private static List<String> setCommand(String key, RedisObject object) {

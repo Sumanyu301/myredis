@@ -4,6 +4,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.InstantSource;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 
@@ -15,11 +16,17 @@ public final class Eval {
     private final Store store;
     private final InstantSource clock;
     private final Aof aof;
+    private final int listMaxListpackBytes;
 
     public Eval(Store store, InstantSource clock, Aof aof) {
+        this(store, clock, aof, RedisList.DEFAULT_MAX_LISTPACK_BYTES);
+    }
+
+    public Eval(Store store, InstantSource clock, Aof aof, int listMaxListpackBytes) {
         this.store = store;
         this.clock = clock;
         this.aof = aof;
+        this.listMaxListpackBytes = listMaxListpackBytes;
     }
 
     public byte[] evalAndRespond(RedisCmd cmd, Transaction transaction) {
@@ -90,6 +97,13 @@ public final class Eval {
             case "BGREWRITEAOF" -> evalBgRewriteAof();
             case "INCR" -> evalIncr(cmd.args());
             case "OBJECT" -> evalObject(cmd.args());
+            case "PEXPIREAT" -> evalPexpireAt(cmd.args());
+            case "LPUSH" -> evalPush(cmd.args(), true);
+            case "RPUSH" -> evalPush(cmd.args(), false);
+            case "LPOP" -> evalPop(cmd.args(), true);
+            case "RPOP" -> evalPop(cmd.args(), false);
+            case "LLEN" -> evalLlen(cmd.args());
+            case "LRANGE" -> evalLrange(cmd.args());
             case "INFO" -> evalInfo();
             case "CLIENT" -> Resp.encode("OK", true);
             case "LATENCY" -> Resp.encodeArray(List.of());
@@ -156,6 +170,9 @@ public final class Eval {
         if (object == null) {
             return Resp.encodeNil();
         }
+        if (object.isList()) {
+            return wrongType();
+        }
         return Resp.encode(object.value(), false);
     }
 
@@ -212,7 +229,7 @@ public final class Eval {
         } catch (ArithmeticException e) {
             return invalidExpireTime("expire");
         }
-        store.put(key, new RedisObject(object.value(), expiresAtMillis));
+        store.put(key, object.withExpiry(expiresAtMillis));
         return Resp.encodeInteger(1);
     }
 
@@ -235,7 +252,7 @@ public final class Eval {
             object = new RedisObject("0", RedisObject.NO_EXPIRY);
         }
         if (object.type() != TypeEncoding.TYPE_STRING) {
-            return Resp.encodeError("WRONGTYPE Operation against a key holding the wrong kind of value");
+            return wrongType();
         }
         if (object.encoding() != TypeEncoding.ENCODING_INT) {
             return notAnInteger();
@@ -306,8 +323,131 @@ public final class Eval {
         return Resp.encode("OK", true);
     }
 
+    private byte[] evalPexpireAt(List<String> args) {
+        if (args.size() != 2) {
+            return wrongNumberOfArguments("pexpireat");
+        }
+        long deadline;
+        try {
+            deadline = Long.parseLong(args.get(1));
+        } catch (NumberFormatException e) {
+            return notAnInteger();
+        }
+        String key = args.get(0);
+        RedisObject object = store.get(key);
+        if (object == null) {
+            return Resp.encodeInteger(0);
+        }
+        if (deadline <= clock.millis()) {
+            store.delete(key);
+        } else {
+            store.put(key, object.withExpiry(deadline));
+        }
+        return Resp.encodeInteger(1);
+    }
+
+    private byte[] evalPush(List<String> args, boolean head) {
+        if (args.size() < 2) {
+            return wrongNumberOfArguments(head ? "lpush" : "rpush");
+        }
+        String key = args.get(0);
+        RedisObject object = store.get(key);
+        if (object != null && !object.isList()) {
+            return wrongType();
+        }
+        if (object == null) {
+            object = RedisObject.ofList(new RedisList(listMaxListpackBytes), RedisObject.NO_EXPIRY);
+            store.put(key, object);
+        }
+        RedisList list = object.list();
+        for (String value : args.subList(1, args.size())) {
+            if (head) {
+                list.pushHead(value);
+            } else {
+                list.pushTail(value);
+            }
+        }
+        return Resp.encodeInteger(list.size());
+    }
+
+    private byte[] evalPop(List<String> args, boolean head) {
+        String name = head ? "lpop" : "rpop";
+        if (args.isEmpty() || args.size() > 2) {
+            return wrongNumberOfArguments(name);
+        }
+        boolean withCount = args.size() == 2;
+        long count = 1;
+        if (withCount) {
+            try {
+                count = Long.parseLong(args.get(1));
+            } catch (NumberFormatException e) {
+                return Resp.encodeError("ERR value is out of range, must be positive");
+            }
+            if (count < 0) {
+                return Resp.encodeError("ERR value is out of range, must be positive");
+            }
+        }
+        String key = args.get(0);
+        RedisObject object = store.get(key);
+        if (object == null) {
+            return withCount ? Resp.encodeNilArray() : Resp.encodeNil();
+        }
+        if (!object.isList()) {
+            return wrongType();
+        }
+        RedisList list = object.list();
+        List<String> popped = new ArrayList<>();
+        while (popped.size() < count && list.size() > 0) {
+            popped.add(head ? list.popHead() : list.popTail());
+        }
+        if (list.size() == 0) {
+            store.delete(key);
+        }
+        return withCount ? Resp.encodeArray(popped) : Resp.encode(popped.get(0), false);
+    }
+
+    private byte[] evalLlen(List<String> args) {
+        if (args.size() != 1) {
+            return wrongNumberOfArguments("llen");
+        }
+        RedisObject object = store.get(args.get(0));
+        if (object == null) {
+            return Resp.encodeInteger(0);
+        }
+        if (!object.isList()) {
+            return wrongType();
+        }
+        return Resp.encodeInteger(object.list().size());
+    }
+
+    private byte[] evalLrange(List<String> args) {
+        if (args.size() != 3) {
+            return wrongNumberOfArguments("lrange");
+        }
+        long start;
+        long stop;
+        try {
+            start = Long.parseLong(args.get(1));
+            stop = Long.parseLong(args.get(2));
+        } catch (NumberFormatException e) {
+            return notAnInteger();
+        }
+        RedisObject object = store.get(args.get(0));
+        if (object == null) {
+            return Resp.encodeArray(List.of());
+        }
+        if (!object.isList()) {
+            return wrongType();
+        }
+        return Resp.encodeArray(object.list().range(start, stop));
+    }
+
     private long deadlineAfterSeconds(long seconds) {
         return Math.addExact(clock.millis(), Math.multiplyExact(seconds, 1000));
+    }
+
+    private static byte[] wrongType() {
+        return Resp.encodeError("WRONGTYPE Operation against a key holding the wrong kind of value");
     }
 
     private static byte[] unknownCommand(RedisCmd cmd) {

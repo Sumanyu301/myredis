@@ -1834,6 +1834,95 @@ Transactions alone can't do "read a value, decide, then write". The read happens
 | No rollback on runtime errors | Match Redis semantics | Same as Redis and DiceDB |
 | `Connection` record as the selector attachment | Per-client buffer + transaction in one place | DiceDB: a `Client` struct with `cqueue` and `isTxn` |
 
+## Lesson 18: Lists, listpack and quicklist
+
+From here on we leave DiceDB's commit history: its next commits are a background AOF thread and cleanup. Lists are our own step, modelled directly on Redis 7.
+
+Commands: `LPUSH` / `RPUSH key v [v …]` (reply: new length), `LPOP` / `RPOP key [count]`, `LLEN`, `LRANGE key start stop` (negative indexes count from the end). The key disappears when its list becomes empty.
+
+### Why not just a linked list?
+
+A textbook linked list costs **two 8-byte pointers per element**, plus a separate heap block for every node. For a list of short items like `"plan"`, `"ship"` or `"42"`, the bookkeeping is bigger than the data, and walking it is pointer chasing with cache misses (Step 5).
+
+Redis's answer: put small lists in **one contiguous byte array**, with no pointers at all.
+
+| Redis version | Small lists | Big lists |
+| --- | --- | --- |
+| < 3.2 | **ziplist** | linked list |
+| 3.2 – 6.x | quicklist (a linked list of ziplists) | quicklist |
+| 7.0+ | **listpack** | **quicklist of listpacks** |
+
+### The listpack layout
+
+```
+[ total bytes : 4 ][ count : 2 ][ entry ][ entry ] … [ 0xFF ]
+                                  entry = [ encoding + data ][ backlen ]
+```
+
+- **Header (6 bytes, little-endian):** the total size, so Redis can append without walking, and the element count.
+- **Each entry** starts with an **encoding byte** whose top bits say what follows:
+
+| First byte | Meaning | Total size |
+| --- | --- | --- |
+| `0xxxxxxx` | integer 0–127, stored *in* the byte | 1 |
+| `10xxxxxx` | string up to 63 bytes, length in the low 6 bits | 1 + len |
+| `110xxxxx` + 1 byte | 13-bit integer (−4096…4095) | 2 |
+| `1110xxxx` + 1 byte | string up to 4095 bytes | 2 + len |
+| `0xF1` / `F2` / `F3` / `F4` | 16 / 24 / 32 / 64-bit integer | 3 / 4 / 5 / 9 |
+| `0xF0` + 4 bytes | string of any length | 5 + len |
+| `0xFF` | end of the listpack | 1 |
+
+Numbers are stored as numbers when the text round-trips exactly (the same `isCanonicalLong` rule as the `int` string encoding in Lesson 13): `"100"` takes **1 byte** instead of 3 characters, and `"007"` stays a string.
+
+- **`backlen`** is the size of `encoding + data`, written **at the end** of the entry so the list can be walked **backwards**: from the end byte, read the backlen, jump back that far, repeat. It's 1–5 bytes, 7 bits per byte. The high bit means "more bytes to the left", so it's read right to left.
+
+Our test pins the exact bytes for `RPUSH k 5 hi`:
+
+```
+0D 00 00 00  02 00   05 01   82 68 69 03   FF
+total = 13   count=2  "5"     "hi"          end
+                     │  └ backlen 1  │        └ backlen 3
+                     └ 7-bit int 5   └ 6-bit string, length 2
+```
+
+### Ziplist vs listpack: the cascade update
+
+The **ziplist** stored each entry's *previous* entry's length (`prevlen`), as 1 byte if under 254, else 5 bytes. Grow one entry past 253 bytes, and the next entry's `prevlen` must grow from 1 to 5 bytes, which can push *that* entry past 253, and so on. One insert could rewrite the entire list: the **cascade update**.
+
+**Listpack** stores each entry's *own* length (`backlen`) instead, so changing one entry never touches its neighbours. That's the whole reason Redis 7 replaced ziplist.
+
+### Quicklist: the best of both
+
+One giant listpack would make every insert at the head shift megabytes. So past a size limit (`list-max-listpack-size`, default **−2 = 8 KB**), Redis switches to a **quicklist**: a doubly linked list where **each node is a listpack** of at most 8 KB.
+
+```
+head ⇄ [listpack ≤ 8 KB] ⇄ [listpack ≤ 8 KB] ⇄ [listpack ≤ 8 KB] ⇄ tail
+```
+
+- The pointer overhead is paid **per node**, not per element.
+- Pushes go to the head or tail node, or to a fresh node when it's full.
+- Converting is cheap: the existing listpack becomes the quicklist's first node.
+- When a quicklist shrinks to one node under **half** the limit, it converts back to a plain listpack. That gap stops it flip-flopping at the boundary.
+
+`OBJECT ENCODING` shows which one a key uses. Live, with the real 8 KB limit: a 4-item `tasks` list → `listpack`, and 1,500 items → `quicklist`.
+
+### Plumbing changes
+
+- **`RedisObject` can now hold a list.** Its value is a `String` or a `RedisList`. `TYPE_LIST = 1 << 4` sits in the same packed type byte as Lesson 13. For lists, the encoding is read live from the `RedisList`, because it changes as the list grows.
+- **`WRONGTYPE` both ways:** `GET` / `INCR` on a list, and list commands on a string.
+- **`EXPIRE` keeps the list:** it now copies the object with a new deadline (`withExpiry`), instead of rebuilding it as a string.
+- **AOF:** a list is rewritten as one `RPUSH key v1 … vn`, plus `PEXPIREAT key <ms>` if it has a TTL. `PEXPIREAT` was added for that, as a real Redis command with an absolute deadline in milliseconds.
+
+### Decisions
+
+| Decision | Why | Redis does |
+| --- | --- | --- |
+| Real byte-level listpack, not an `ArrayDeque` | See the memory ideas in action; byte-exact tests | Same format |
+| Size limit in bytes (8 KB), not entry count | Matches Redis's default `-2` | `list-max-listpack-size` supports both |
+| Shrink back to listpack below half the limit | Stops flip-flopping at the boundary | Same rule |
+| Each insert copies the byte array | Simple, and shows why big listpacks are split | `realloc` + `memmove` |
+| `LRANGE` walks the list from the start | Fine for now | Same idea; it can start from the tail for negative ranges |
+
 ## Coming next
 
 The next lessons follow DiceDB's commit order. Each one gets written up here once it's built.
@@ -1849,6 +1938,7 @@ Every choice where we did something different from DiceDB, or picked between rea
 
 | Lesson | Decision | Why | DiceDB / Redis does |
 | --- | --- | --- | --- |
+| 18 | Byte-level listpack + quicklist of listpacks (8 KB nodes) | Same layout and limits as Redis 7 | Same as Redis. DiceDB: no lists at this point |
 | 17 | Command table with arity; queuing errors make EXEC abort | Never run a half-valid batch | Same as Redis. DiceDB: queues anything |
 | 16 | Shutdown hook only sets a flag; the event loop saves and exits | One thread owns the store, so no locks | Same as Redis. DiceDB: atomic status + spin-wait |
 | 15 | Sample 5 keys into a 16-slot pool, one round per eviction | Near-LRU quality with no extra memory per key | Same as Redis. DiceDB: one sample per batch |

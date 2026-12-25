@@ -3,10 +3,13 @@ package com.myredis.core;
 public final class TypeEncoding {
 
     public static final int TYPE_STRING = 0 << 4;
+    public static final int TYPE_LIST = 1 << 4;
 
     public static final int ENCODING_RAW = 0;
     public static final int ENCODING_INT = 1;
     public static final int ENCODING_EMBSTR = 8;
+    public static final int ENCODING_QUICKLIST = 9;
+    public static final int ENCODING_LISTPACK = 11;
 
     static final int EMBSTR_MAX_BYTES = 44;
 
@@ -41,11 +44,13 @@ public final class TypeEncoding {
         return switch (encoding(typeEncoding)) {
             case ENCODING_INT -> "int";
             case ENCODING_EMBSTR -> "embstr";
+            case ENCODING_QUICKLIST -> "quicklist";
+            case ENCODING_LISTPACK -> "listpack";
             default -> "raw";
         };
     }
 
-    private static boolean isCanonicalLong(String value) {
+    static boolean isCanonicalLong(String value) {
         if (value.isEmpty() || value.length() > 20) {
             return false;
         }
