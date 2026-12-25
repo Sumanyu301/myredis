@@ -35,6 +35,7 @@ public final class Eval {
             case "INFO" -> evalInfo();
             case "CLIENT" -> Resp.encode("OK", true);
             case "LATENCY" -> Resp.encodeArray(List.of());
+            case "DEBUG" -> evalDebug(cmd.args());
             default -> Resp.encodeError("ERR unknown command '" + cmd.cmd() + "'");
         };
     }
@@ -221,6 +222,30 @@ public final class Eval {
                     .append(",avg_ttl=0\r\n");
         }
         return Resp.encode(info.toString(), false);
+    }
+
+    private byte[] evalDebug(List<String> args) {
+        if (args.isEmpty()) {
+            return wrongNumberOfArguments("debug");
+        }
+        if (!args.get(0).equalsIgnoreCase("SLEEP")) {
+            return Resp.encodeError("ERR unknown subcommand '" + args.get(0) + "'. Try DEBUG HELP.");
+        }
+        if (args.size() != 2) {
+            return wrongNumberOfArguments("debug|sleep");
+        }
+        double seconds;
+        try {
+            seconds = Double.parseDouble(args.get(1));
+        } catch (NumberFormatException e) {
+            return Resp.encodeError("ERR value is not a valid float");
+        }
+        try {
+            Thread.sleep((long) (seconds * 1000));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        return Resp.encode("OK", true);
     }
 
     private long deadlineAfterSeconds(long seconds) {

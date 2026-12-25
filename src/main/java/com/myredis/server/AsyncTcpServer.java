@@ -9,6 +9,7 @@ import java.nio.channels.Selector;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import java.util.Iterator;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
 public class AsyncTcpServer {
@@ -18,17 +19,50 @@ public class AsyncTcpServer {
 
     private final String host;
     private final int port;
-    private final RequestHandler handler = RequestHandler.withSystemClock();
+    private final RequestHandler handler;
     private final ByteBuffer readBuffer = ByteBuffer.allocate(RequestHandler.READ_CHUNK_BYTES);
+    private final CountDownLatch listening = new CountDownLatch(1);
+    private final CountDownLatch stopped = new CountDownLatch(1);
+    private volatile boolean shutdownRequested = false;
+    private volatile Selector selector;
     private int concurrentClients = 0;
 
     public AsyncTcpServer(String host, int port) {
+        this(host, port, RequestHandler.withSystemClock());
+    }
+
+    AsyncTcpServer(String host, int port, RequestHandler handler) {
         this.host = host;
         this.port = port;
+        this.handler = handler;
+    }
+
+    public void requestShutdown() {
+        shutdownRequested = true;
+        Selector current = selector;
+        if (current != null) {
+            current.wakeup();
+        }
+    }
+
+    public boolean awaitStopped(long timeout, TimeUnit unit) throws InterruptedException {
+        return stopped.await(timeout, unit);
+    }
+
+    boolean awaitListening(long timeout, TimeUnit unit) throws InterruptedException {
+        return listening.await(timeout, unit);
     }
 
     public void run() throws IOException {
-        System.out.println("Loaded " + handler.replayAof() + " keys from " + Config.AOF_FILE);
+        try {
+            serveUntilShutdown();
+        } finally {
+            stopped.countDown();
+        }
+    }
+
+    private void serveUntilShutdown() throws IOException {
+        System.out.println("Loaded " + handler.replayAof() + " keys from the AOF");
         // Selector watches many channels and reports which are ready. It is Java's cross-platform wrapper over the OS
         // readiness API (kqueue on macOS, epoll on Linux, wepoll on Windows), so this code runs unchanged on each.
         try (Selector selector = Selector.open();
@@ -41,10 +75,12 @@ public class AsyncTcpServer {
 
             System.out.println("Async server listening on " + host + ":" + port
                     + " using " + selector.getClass().getSimpleName());
+            this.selector = selector;
+            listening.countDown();
 
             // Deadline for the next expired-key cleanup. nanoTime is a monotonic stopwatch, so wall-clock jumps can't stall it.
             long nextExpiryCycleNanos = System.nanoTime() + ACTIVE_EXPIRY_INTERVAL_NANOS;
-            for (;;) {
+            while (!shutdownRequested) {
                 // Ask the kernel which registered sockets are ready, sleeping until one is or the cleanup deadline hits.
                 // Ready sockets land in selectedKeys(). select(0) would sleep forever, so selectNow() checks once instead.
                 long waitMillis = TimeUnit.NANOSECONDS.toMillis(nextExpiryCycleNanos - System.nanoTime());
@@ -76,7 +112,19 @@ public class AsyncTcpServer {
                     }
                 }
             }
+            shutDown(selector);
         }
+    }
+
+    private void shutDown(Selector selector) throws IOException {
+        System.out.println("Shutting down: saving keys to the AOF");
+        int saved = handler.saveAof();
+        for (SelectionKey key : selector.keys()) {
+            if (key.channel() instanceof SocketChannel) {
+                disconnect(key);
+            }
+        }
+        System.out.println("Saved " + saved + " keys. Bye!");
     }
 
     private void deleteExpiredKeys() {

@@ -29,9 +29,13 @@ final class RequestHandler {
     }
 
     static RequestHandler withSystemClock() {
+        return withSystemClock(Path.of(Config.AOF_FILE));
+    }
+
+    static RequestHandler withSystemClock(Path aofFile) {
         InstantSource clock = InstantSource.system();
         Store store = new Store(clock, RandomGenerator.getDefault(), Config.KEYS_LIMIT, Config.EVICTION_POLICY, Config.EVICTION_RATIO);
-        Aof aof = new Aof(Path.of(Config.AOF_FILE));
+        Aof aof = new Aof(aofFile);
         return new RequestHandler(store, new Eval(store, clock, aof), aof);
     }
 
@@ -83,6 +87,11 @@ final class RequestHandler {
 
     int deleteExpiredKeys() {
         return store.deleteExpiredKeys();
+    }
+
+    int saveAof() throws IOException {
+        aof.rewrite(store);
+        return store.size();
     }
 
     int keyCount() {
