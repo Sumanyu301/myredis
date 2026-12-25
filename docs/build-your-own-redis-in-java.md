@@ -1,6 +1,6 @@
 # Build Your Own Redis in Java
 
-Last updated: 2026-12-22
+Last updated: 2026-12-25
 
 ## Introduction
 
@@ -1302,10 +1302,11 @@ These numbers are for a 64-bit HotSpot JVM with compressed references (the defau
 | Bytes | Field |
 | --- | --- |
 | 0–11 | Header |
-| 12–15 | `value` (reference to the String) |
+| 12 | `typeEncoding` (byte) |
+| 13–15 | Padding |
 | 16–23 | `expiresAtMillis` (long) |
-| 24 | `typeEncoding` (byte) |
-| 25–31 | Padding |
+| 24–27 | `value` (reference to the String) |
+| 28–31 | Padding |
 
 **Object 2: the `String` (24 bytes)**
 
@@ -1482,14 +1483,302 @@ The exporter believes it's talking to Redis. It sends `INFO` and turns `db0:keys
 
 We built it too: see "Watching eviction live" in Lesson 14.
 
+## Lesson 15: Approximated LRU
+
+Random eviction is fair but blind: it's just as likely to throw out the key everyone reads every second as a key nobody has touched in a week. **LRU (Least Recently Used)** bets that the past predicts the future: *if a key hasn't been used for a long time, it probably won't be soon.* So evict the key that has gone unused the longest.
+
+### Exact LRU, and why Redis doesn't use it
+
+The textbook version is a **hash map plus a doubly linked list** (LeetCode 146):
+
+```
+most recent ◀── [k7] ⇄ [k2] ⇄ [k9] ⇄ [k4] ──▶ least recent (evict this)
+```
+
+- Every **read or write** unlinks the key and moves it to the front.
+- Evicting means taking the key at the back. Everything is O(1).
+
+It's perfect, but it costs Redis in two ways:
+
+| Cost | Why it hurts |
+| --- | --- |
+| **Memory:** 2 extra pointers per key, 16 bytes | Step 7: a whole `robj` is only 16 bytes. This would double the bookkeeping for millions of small keys |
+| **Speed:** every `GET` becomes a write that re-links list nodes | Step 5: the nodes are scattered on the heap, so each move is pointer chasing and cache misses, on the hottest path there is |
+
+### Redis's trick: sample, don't track
+
+**1. Stamp, don't link.** Every key remembers *when* it was last used: the 24-bit `lru` field inside `robj` (Step 7). It's free, because those bits were already there. Each access just overwrites the stamp. No list, no pointers.
+
+24 bits in seconds is about 194 days before the clock wraps around. Idle time is computed with that wrap in mind: if now < stamp, idle = (max − stamp) + now.
+
+**2. Sample at eviction time.** When memory is full, pick **5 random keys** (`maxmemory-samples`) and look at their stamps. The one idle the longest is the candidate.
+
+**3. Keep a pool of the best candidates.** Redis keeps an **eviction pool of 16 keys**, sorted by idle time. Each eviction adds that round's samples to the pool. Old, good candidates stay there until something idler pushes them out. So the pool remembers across rounds, and each eviction is effectively choosing from far more than 5 keys.
+
+**4. Evict from the idle end of the pool.**
+
+### How good is "approximate"?
+
+Redis's own docs compare it to true LRU. With 5 samples it's close; with 10 it's almost the same. The keys it gets wrong are ones that were *almost* the oldest anyway, which barely matters for a cache. In return: zero extra memory per key, and reads only write a timestamp.
+
+The big idea is the same one as active expiry (Lesson 8): **a random sample is a cheap, good-enough estimate of the whole.**
+
+### In DiceDB (a37c5f2)
+
+- `Obj` gets a `LastAccessedAt uint32` holding the clock in seconds, masked to 24 bits. Go has no bitfields, so it uses a full 32-bit field.
+- Creating or reading a key stamps it.
+- On eviction, 5 keys go into a pool (max 16) kept sorted by idle time. Up to 40% of the limit is then popped from the pool and deleted.
+
+**Q: Where does this 24-bit number come from? I thought it was 16 for what and where, 3 for the length and timestamp, and 1 for the end character.**
+
+Two mix-ups. First, those numbers are **bytes**, not bits: a 16-byte card, a 3-byte note, a 1-byte end marker. One byte = 8 bits. Second, the timestamp isn't in the 3-byte note. The note only holds the length, the room and the note type.
+
+The 24 bits live **inside the ID card**, in its first 4 bytes (seats 0–3, "what is it, how is it stored, when was it last used?"):
+
+```
+seats 0–3 = 32 bits
+┌──────┬──────────┬──────────────────────────────┐
+│ type │ encoding │ lru: last used, 24 bits      │
+│ 4    │ 4        │ 24                           │
+└──────┴──────────┴──────────────────────────────┘
+```
+
+**Why 24?** It's what's left over. Type and encoding take 4 bits each (Lesson 13: we packed them into one byte the same way). Redis wanted that first group to be exactly 32 bits, because 32 bits + the 4-byte `refcount` = 8 bytes, so the 8-byte pointer starts on seat 8 with no padding (Step 6). 32 − 4 − 4 = 24.
+
+**Is 24 bits enough?** 2²⁴ = 16,777,216. Counted in seconds, that's about 194 days before the clock wraps back to 0. For "which of these keys is idlest", that's plenty. A full 64-bit timestamp would have made `robj` 4 bytes bigger, and that's paid on every key.
+
+**Q: Just tell me what's stored where for `hello`. Is it 16 bytes for "what it is", 8 more for "where", 3 for the length, 1 for the end, and 44 left for data?**
+
+Almost. The one fix: the 8-byte "where" is **inside** the 16-byte card, not added on top of it. And everything here is in **bytes**. A bit is one tiny on/off switch inside a byte (8 per byte), and only seats 0–3 get sliced that finely.
+
+Every field, seat by seat, for `SET greeting hello`:
+
+| Seats | Size | Field | Holds for `hello` |
+| --- | --- | --- | --- |
+| 0 | 1 byte | `type` (4 bits) + `encoding` (4 bits) | string, embstr |
+| 1–3 | 3 bytes = 24 bits | `lru` | when it was last used |
+| 4–7 | 4 bytes | `refcount` | 1 |
+| 8–15 | 8 bytes | `ptr` ("where") | address of seat 19 |
+| 16 | 1 byte | `len` | 5 |
+| 17 | 1 byte | `alloc` | 5 |
+| 18 | 1 byte | `flags` | "small note" |
+| 19–23 | 5 bytes | the text | `h e l l o` |
+| 24 | 1 byte | end marker | `\0` |
+
+- Seats 0–15 are the **card** (`robj`, 16 bytes). The timestamp is **seats 1–3**, the 24 bits.
+- Seats 16–18 are the **note** (`sdshdr8`, 3 bytes).
+- Seats 19 onward are the **text**, then the end marker.
+
+`hello` uses 25 seats, so jemalloc hands back its **32-byte** slot, and seats 25–31 sit empty. **64 is the biggest slot an embstr may use:** 16 + 3 + 44 + 1 = 64. Text of 45 bytes or more would need a bigger slot, so it becomes `raw`.
+
+**Q: What is the reference count? Is it the pointer? And are seats 8–15, the "where", the exact address?**
+
+Seats 8–15: **yes**, that's the real memory address, a plain number like `0x7f3a2c001013`. For an `embstr` it points at seat 19 of its *own* chunk, right after the note. For `raw` it points at a separate chunk somewhere else.
+
+`refcount` (seats 4–7) is **not** a pointer. It's a plain counter: **how many places are using this object right now.**
+
+- `SET greeting hello` → the database holds the object → refcount **1**.
+- A command that's working with the value can hold it too → **2** for a moment, then back to **1**.
+- `DEL greeting` → the database lets go → **0** → nobody needs it, so Redis frees the memory.
+
+Each holder adds 1 when it starts using the object and subtracts 1 when it's done. **The last one out frees the memory.** C has no garbage collector, so this is how Redis knows when it's safe to call `free`.
+
+The shared integers 0–9999 (Step 7) are where this pays off: thousands of keys holding `5` all point at **one** object for `5`, instead of each getting its own copy. Redis marks those objects with a special "never free" refcount.
+
+In our Java version, the garbage collector does this job, so `RedisObject` has no refcount.
+
+**Q: How does *our* RedisObject look, and how are its bytes divided?**
+
+Our `SET greeting hello` makes **three objects** on the Java heap (Step 8). Each one starts with a 12-byte header and rounds up to a multiple of 8:
+
+**1. `RedisObject`, 32 bytes**, our version of the card:
+
+| Bytes | Size | Field | Holds |
+| --- | --- | --- | --- |
+| 0–7 | 8 | mark word (header) | lock and GC bookkeeping, the hash |
+| 8–11 | 4 | class pointer (header) | "I'm a RedisObject" |
+| 12 | 1 | `typeEncoding` | string + embstr, packed like Redis's seat 0 |
+| 13–15 | 3 | padding | empty |
+| 16–23 | 8 | `expiresAtMillis` | the deadline, or −1 |
+| 24–27 | 4 | `value` | where the String is (compressed reference) |
+| 28–31 | 4 | padding | empty |
+
+This is the real layout, printed by JOL (Java Object Layout) on JDK 21:
+
+```
+$ java -Djol.magicFieldOffset=true -jar jol-cli.jar internals -cp target/classes com.myredis.core.RedisObject
+OFF  SZ   TYPE              DESCRIPTION
+  0   8                     (object header: mark)
+  8   4                     (object header: class)
+ 12   1   byte              RedisObject.typeEncoding
+ 13   3                     (alignment/padding gap)
+ 16   8   long              RedisObject.expiresAtMillis
+ 24   4   java.lang.String  RedisObject.value
+ 28   4                     (object alignment gap)
+Instance size: 32 bytes
+```
+
+The JVM put the 1-byte field into the gap right after the header, and the `long` on 16 (a multiple of 8). Nothing in our source says any of this: `RedisObject` is just a one-line record, and the JVM picks the layout. (Records need `-Djol.magicFieldOffset=true`, because the JDK refuses to report record field offsets the normal way.)
+
+**2. `String`, 24 bytes:** header (0–11), cached `hash` (12–15), where the bytes are (16–19), `coder` (20), `hashIsZero` (21), padding (22–23).
+
+**3. `byte[]`, 24 bytes:** header (0–11), length 5 (12–15), `h e l l o` (16–20), padding (21–23).
+
+That's 80 bytes total, against Redis's one 32-byte chunk.
+
+**Compared with Redis's card:**
+
+| Redis `robj` | Ours |
+| --- | --- |
+| type + encoding (1 byte) | `typeEncoding` ✓ |
+| `lru`, 24 bits | **missing**: next lesson adds it |
+| `refcount` | not needed, the GC does it |
+| `ptr` (8 bytes) | `value` (4 bytes, compressed) |
+| no expiry here (Redis keeps a separate expires table) | `expiresAtMillis` |
+
+**A nice surprise for the LRU lesson:** a 4-byte `int` for "last used" fits exactly in the 4-byte gap at 28–31. So `RedisObject` **stays 32 bytes**, and the field costs us nothing, just like Redis's 24 bits.
+
+### Building it
+
+**1. `RedisObject` gets a "last used" stamp.** A Java record can't have a field that changes, and the stamp changes on every read. So `RedisObject` became a small final class with the same accessors, plus a mutable `int lastAccessedStamp`. Creating a new object on every `GET` just to update a timestamp would be garbage on the hottest path.
+
+JOL confirms it costs nothing. The JVM put the new `int` in the gap right after the header, and the object stays **32 bytes**:
+
+```
+ 12   4   int     RedisObject.lastAccessedStamp
+ 16   8   long    RedisObject.expiresAtMillis
+ 24   1   byte    RedisObject.typeEncoding
+ 25   3           (padding)
+ 28   4   String  RedisObject.value
+Instance size: 32 bytes
+```
+
+**2. `LruClock`, the 24-bit clock.** `stamp(millis)` = seconds, masked to 24 bits (`& 0xFFFFFF`). `idleSeconds(now, stamp)` handles the wrap: if `now < stamp`, the clock went around, so idle = `(MAX − stamp) + now + 1`. Redis's version leaves off the `+ 1` and is one second short across the wrap, which doesn't matter at this precision.
+
+**3. Who stamps.** `Store.put` stamps new objects. `Store.get` stamps every read. A new `Store.peek` reads *without* stamping, and it's used by `TTL`, `OBJECT`, and `DEL`. Like Redis's `LOOKUP_NOTOUCH`: looking at a key's metadata shouldn't make it look "recently used".
+
+**4. `EvictionPool`, 16 candidates sorted by idle time.**
+
+- `offer(key, stamp, now)`: skip if the key is already there. If the pool is full and this key is less idle than the *least* idle one, skip it. Otherwise insert it in sorted order and drop the least idle if over 16.
+- `popIdlest()` takes from the idle end.
+- `forget(key)` runs whenever a key is read, overwritten or removed, so the pool never offers a stale or deleted candidate.
+
+It stores each candidate's *stamp*, not its idle time. Idle is computed with one `now` for every comparison, so old entries and new samples are always compared fairly.
+
+**5. The eviction loop** (`ALLKEYS_LRU`, now the default):
+
+```
+repeat 40 times (40% of the limit):
+    sample 5 random keys into the pool  (all keys, if there are ≤ 5)
+    pop the idlest, delete it
+```
+
+That's Redis's shape: one sampling round per evicted key, with the pool carrying good candidates over between rounds. DiceDB samples only once per batch, so its pool runs dry after a few keys.
+
+**6. `OBJECT IDLETIME key`** replies with how many seconds since the key was last read or written. It's the easiest way to watch the stamps from `redis-cli`.
+
+### Seeing it work
+
+Set `key1`…`key100`, wait 3 seconds, `GET key1`…`key10`, then add one more key to trigger eviction:
+
+```
+OBJECT IDLETIME key1   → 0
+OBJECT IDLETIME key50  → 3
+INFO                   → db0:keys=61
+hot keys alive: 10/10
+```
+
+40 keys went, and none of them were the 10 we'd just read. With random eviction, each hot key would have had a 40% chance of going.
+
+### Decisions
+
+| Decision | Why | DiceDB / Redis does |
+| --- | --- | --- |
+| `RedisObject` is a class with a mutable stamp | Reads update it in place; no new object per `GET` | Redis: writes `robj->lru` in place |
+| `peek` doesn't touch the stamp | `TTL` / `OBJECT` / `DEL` aren't "uses" | Redis: `LOOKUP_NOTOUCH` |
+| Sample 5 + pool of 16, one round per eviction | Pool keeps good candidates between rounds | Same as Redis. DiceDB: one sample per batch |
+| Pool forgets a key when it's read or removed | No stale or deleted candidates | Redis: checks the key still exists at pop time |
+| Added `OBJECT IDLETIME` | See LRU working from `redis-cli` | Same as Redis |
+| Expiry stays inside `RedisObject` | Already works; no need to move it | DiceDB moves it to a separate `expires` map, like Redis |
+
+## Lesson 16: Graceful shutdown
+
+Until now, Ctrl+C killed the server on the spot. Everything written since the last `BGREWRITEAOF` was lost, and a command in the middle of running could be cut off. **Graceful shutdown** means: when asked to stop, finish the command you're on, save everything, close the clients politely, *then* exit.
+
+### Signals: how the OS asks a process to stop
+
+| Signal | Sent by | Default |
+| --- | --- | --- |
+| `SIGINT` | Ctrl+C in the terminal | Die immediately |
+| `SIGTERM` | `kill <pid>`, Docker, Kubernetes, systemd | Die immediately |
+| `SIGKILL` | `kill -9` | Die, and it **can't** be caught. No graceful anything |
+
+A program can catch the first two and run its own code instead. Java exposes this as a **shutdown hook**: a thread you register with `Runtime.addShutdownHook`. On SIGINT or SIGTERM, the JVM starts that thread.
+
+### The trap: two threads, one store
+
+The hook runs on **a different thread**. Our whole design (Lesson 5) is that *only the event loop thread touches the store*, which is why we need no locks. If the hook saved the AOF directly, it could read the `HashMap` while the event loop was halfway through a `SET`. That's a torn, inconsistent snapshot.
+
+DiceDB handles this with an atomic status flag (`WAITING` / `BUSY` / `SHUTTING_DOWN`). The signal handler spins while the engine is `BUSY`, then saves from the signal goroutine.
+
+We do what **real Redis** does instead: the signal handler doesn't do the work, it just **raises a flag**. Redis's handler sets `shutdown_asap = 1`, and the next tick of the event loop sees it and shuts down from the main thread.
+
+```
+shutdown hook thread                event loop thread
+────────────────────                ─────────────────
+SIGTERM arrives
+shutdownRequested = true  ───────▶  (finishes the command it's on)
+selector.wakeup()         ───────▶  select() returns at once
+stopped.await(30 s)                 while (!shutdownRequested) → exits
+        ⋮                           save AOF, close every client
+        ⋮                  ◀─────── stopped.countDown()
+hook returns → JVM exits
+```
+
+- **`volatile boolean shutdownRequested`:** `volatile` makes sure the event loop thread *sees* the hook thread's write. Without it, the loop could keep reading a cached `false` forever.
+- **`selector.wakeup()`:** the loop may be asleep inside `select()` waiting for traffic. Wakeup makes `select()` return right away, so we don't wait for the next 100 ms tick or the next client.
+- **`CountDownLatch stopped`:** the hook must not return early, because the JVM exits as soon as every hook has returned. The latch lets the hook wait until the loop says "done". It waits at most 30 s, so a stuck loop can't block exit forever.
+- **Only one thread ever touches the store**, so there are no locks and no torn snapshots.
+
+### "Finish the current command" comes for free
+
+The event loop is single-threaded, so it only checks the flag **between** commands. Whatever it's running when the signal arrives runs to the end, and its reply is sent. There's no special `BUSY` state to track.
+
+To *see* that, we added **`DEBUG SLEEP <seconds>`** (a real Redis command; DiceDB adds a plain `SLEEP`). It blocks the event loop on purpose:
+
+```
+$ redis-cli DEBUG SLEEP 3      # in one terminal
+$ kill <pid>                   # 0.5 s later, in another
+
+sleep reply: OK after 3s
+Shutting down: saving keys to the AOF
+Client disconnected (concurrent clients: 0)
+Saved 2 keys. Bye!
+```
+
+The server waited the full 3 s, answered `OK`, and only then saved and exited. On restart: `Loaded 2 keys from the AOF`, `GET name` → `sumanyu`, and the TTL was still counting down (`295`), thanks to `PXAT` from Lesson 12.
+
+### Things that surprised us
+
+- **A background job ignores Ctrl+C.** When a script starts `java … &`, the shell sets SIGINT to "ignore" for that job, and the JVM keeps the setting, so our first test hung. Ctrl+C in a real terminal works fine. In scripts, use `kill` (SIGTERM).
+- **Exit code 143** = 128 + 15 (SIGTERM). That's the JVM's normal code after a signal-triggered shutdown, not a crash.
+- **`kill -9` still loses data.** Nothing can catch SIGKILL. Real Redis handles that with an AOF that's written *on every command* (`appendfsync`), not only at shutdown.
+
+### Decisions
+
+| Decision | Why | DiceDB / Redis does |
+| --- | --- | --- |
+| The hook only sets a flag; the event loop saves | Only one thread ever touches the store | Redis: same (`shutdown_asap`). DiceDB: spin-waits on an atomic status, then saves from the signal goroutine |
+| `selector.wakeup()` after setting the flag | Don't wait for the next tick to notice | Redis: the next `serverCron` tick notices |
+| The hook waits on a latch, up to 30 s | The JVM exits when the hooks return | Redis: `shutdown-timeout` (10 s default) for replicas |
+| `DEBUG SLEEP`, not `SLEEP` | That's the real Redis command | DiceDB: custom `SLEEP` |
+
 ## Coming next
 
 The next lessons follow DiceDB's commit order. Each one gets written up here once it's built.
 
 | Next lesson | DiceDB commit | The idea |
 | --- | --- | --- |
-| Approximated LRU | a37c5f2 | Evict the least recently used key from a small random sample, the way Redis does it, instead of keeping a full LRU list |
-| Graceful shutdown | 0b848b8 | Catch Ctrl+C (SIGINT/SIGTERM), finish the current command, save, then exit |
 | Transactions | d284bd0 | `MULTI` / `EXEC` / `DISCARD`: queue commands and run them as one atomic block |
 
 ## Decision log
@@ -1498,6 +1787,9 @@ Every choice where we did something different from DiceDB, or picked between rea
 
 | Lesson | Decision | Why | DiceDB / Redis does |
 | --- | --- | --- | --- |
+| 16 | Shutdown hook only sets a flag; the event loop saves and exits | One thread owns the store, so no locks | Same as Redis. DiceDB: atomic status + spin-wait |
+| 15 | Sample 5 keys into a 16-slot pool, one round per eviction | Near-LRU quality with no extra memory per key | Same as Redis. DiceDB: one sample per batch |
+| 15 | `RedisObject` became a class with a mutable LRU stamp | Reads update the stamp in place | Redis: `robj->lru` updated in place |
 | 14 | Evict 40% of the limit at once, at least 1 key | Amortizes eviction; avoids rounding to 0 | DiceDB: same ratio. Redis: evicts until under `maxmemory` |
 | 14 | `RandomKeySet` (renamed `ExpiringKeys`) tracks all keys too | O(1) random key for eviction | DiceDB: Go's random map order |
 | 13 | An integer must round-trip exactly to get `int` | `007` and `+5` would come back as different bytes | Same as Redis (`string2ll`). DiceDB: Go's `ParseInt` accepts `+5` |
