@@ -270,6 +270,20 @@ class EvalTest {
         assertEquals("*0\r\n", eval("LATENCY", "LATEST"));
     }
 
+    @Test
+    void objectIdletimeCountsSecondsSinceTheLastRead() {
+        eval("SET", "k", "v");
+        clock.advanceMillis(7_000);
+        assertEquals(":7\r\n", eval("OBJECT", "IDLETIME", "k"));
+
+        eval("TTL", "k");
+        assertEquals(":7\r\n", eval("OBJECT", "IDLETIME", "k"));
+
+        eval("GET", "k");
+        assertEquals(":0\r\n", eval("OBJECT", "IDLETIME", "k"));
+        assertEquals("$-1\r\n", eval("OBJECT", "IDLETIME", "missing"));
+    }
+
     private String eval(String cmd, String... args) {
         return new String(eval.evalAndRespond(new RedisCmd(cmd, List.of(args))), UTF_8);
     }

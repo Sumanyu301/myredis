@@ -201,6 +201,58 @@ class StoreTest {
         assertEquals(0, store.expiringKeyCount());
     }
 
+    @Test
+    void lruEvictionThrowsOutTheKeyUnusedTheLongest() {
+        Store limited = new Store(clock, new Random(42), 3, EvictionPolicy.ALLKEYS_LRU, 0.34);
+        limited.put("a", persistent());
+        clock.advanceMillis(1_000);
+        limited.put("b", persistent());
+        clock.advanceMillis(1_000);
+        limited.put("c", persistent());
+        clock.advanceMillis(1_000);
+        limited.get("a");
+        clock.advanceMillis(1_000);
+
+        limited.put("d", persistent());
+
+        assertNull(limited.peek("b"));
+        assertNotNull(limited.peek("a"));
+        assertNotNull(limited.peek("c"));
+        assertNotNull(limited.peek("d"));
+    }
+
+    @Test
+    void lruEvictionKeepsKeysThatAreStillBeingRead() {
+        Store limited = new Store(clock, new Random(42), 100, EvictionPolicy.ALLKEYS_LRU, 0.40);
+        for (int i = 0; i < 100; i++) {
+            limited.put("k" + i, persistent());
+        }
+        clock.advanceMillis(60_000);
+        for (int i = 0; i < 20; i++) {
+            limited.get("k" + i);
+        }
+        clock.advanceMillis(1_000);
+
+        limited.put("new", persistent());
+
+        assertEquals(61, limited.size());
+        for (int i = 0; i < 20; i++) {
+            assertNotNull(limited.peek("k" + i), "hot key k" + i + " was evicted");
+        }
+    }
+
+    @Test
+    void readingAKeyRefreshesItsIdleTimeButPeekingDoesNot() {
+        store.put("k", persistent());
+        clock.advanceMillis(5_000);
+
+        store.peek("k");
+        assertEquals(5, store.idleSeconds("k"));
+
+        store.get("k");
+        assertEquals(0, store.idleSeconds("k"));
+    }
+
     private RedisObject expiringIn(long millis) {
         return new RedisObject("v", clock.millis() + millis);
     }
