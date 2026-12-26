@@ -64,6 +64,10 @@ public final class Resp {
         return (":" + value + "\r\n").getBytes(ISO_8859_1);
     }
 
+    public static byte[] encodeNilArray() {
+        return "*-1\r\n".getBytes(ISO_8859_1);
+    }
+
     public static byte[] encodeNil() {
         return "$-1\r\n".getBytes(ISO_8859_1);
     }

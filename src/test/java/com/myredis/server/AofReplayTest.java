@@ -66,6 +66,22 @@ class AofReplayTest {
     }
 
     @Test
+    void listsSurviveARestartWithTheirOrderAndDeadline() throws IOException {
+        Path file = dir.resolve("lists.aof");
+        RequestHandler before = handlerFor(file);
+        send(before, "*5\r\n$5\r\nRPUSH\r\n$1\r\nq\r\n$1\r\na\r\n$1\r\nb\r\n$3\r\n300\r\n");
+        send(before, "*3\r\n$6\r\nEXPIRE\r\n$1\r\nq\r\n$2\r\n10\r\n");
+        send(before, "*1\r\n$12\r\nBGREWRITEAOF\r\n");
+
+        clock.advanceMillis(4_000);
+        RequestHandler after = handlerFor(file);
+        assertEquals(1, after.replayAof());
+
+        assertEquals("*3\r\n$1\r\na\r\n$1\r\nb\r\n$3\r\n300\r\n", send(after, "*4\r\n$6\r\nLRANGE\r\n$1\r\nq\r\n$1\r\n0\r\n$2\r\n-1\r\n"));
+        assertEquals(":6\r\n", send(after, "*2\r\n$3\r\nTTL\r\n$1\r\nq\r\n"));
+    }
+
+    @Test
     void replayWithNoFileStartsEmpty() throws IOException {
         assertEquals(0, handlerFor(dir.resolve("missing.aof")).replayAof());
     }

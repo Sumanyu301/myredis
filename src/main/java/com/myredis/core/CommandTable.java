@@ -19,6 +19,13 @@ final class CommandTable {
             Map.entry("CLIENT", -2),
             Map.entry("LATENCY", -2),
             Map.entry("DEBUG", -2),
+            Map.entry("PEXPIREAT", 3),
+            Map.entry("LPUSH", -3),
+            Map.entry("RPUSH", -3),
+            Map.entry("LPOP", -2),
+            Map.entry("RPOP", -2),
+            Map.entry("LLEN", 2),
+            Map.entry("LRANGE", 4),
             Map.entry("MULTI", 1),
             Map.entry("EXEC", 1),
             Map.entry("DISCARD", 1));
