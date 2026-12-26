@@ -44,14 +44,15 @@ Port **7379**, so it never clashes with a real Redis on 6379.
 | **Expiry** | Passive (checked on read) plus active: 20 random keys sampled every 100 ms, Redis's `activeExpireCycle` |
 | **Eviction** | `allkeys-random` and **approximated LRU**: a 24-bit clock per key, sampling 5 keys into a 16-slot eviction pool |
 | **Persistence** | AOF rewrite (`BGREWRITEAOF`), written to a temp file, fsynced and atomically renamed, then replayed on startup |
-| **Object encodings** | `int` / `embstr` / `raw`, decided the way Redis does (44 bytes, and we know why) |
+| **Lists** | A byte-for-byte Redis **listpack** for small lists (one packed array, numbers stored as compact ints). Past 8 KB it becomes a **quicklist**, a linked list of listpacks |
+| **Object encodings** | `int` / `embstr` / `raw` for strings, `listpack` / `quicklist` for lists, decided the way Redis does |
 | **Transactions** | `MULTI` / `EXEC` / `DISCARD` with a per-connection queue. Queuing mistakes abort with `EXECABORT`, and there's no rollback, just like Redis |
 | **Graceful shutdown** | Ctrl+C or SIGTERM: finish the current command, save to the AOF, close clients, exit |
 | **Monitoring** | `INFO` keyspace stats, scraped by `redis_exporter` into Prometheus and graphed in Grafana |
 
 ## 📜 Commands
 
-`PING` · `ECHO` · `SET` (with `EX`, `PXAT`) · `GET` · `DEL` · `EXPIRE` · `TTL` · `INCR` · `INFO` · `OBJECT ENCODING` · `OBJECT IDLETIME` · `MULTI` · `EXEC` · `DISCARD` · `BGREWRITEAOF` · `DEBUG SLEEP` · `CLIENT` / `LATENCY` (stubs for monitoring tools)
+`PING` · `ECHO` · `SET` (with `EX`, `PXAT`) · `GET` · `DEL` · `EXPIRE` · `TTL` · `INCR` · `LPUSH` · `RPUSH` · `LPOP` · `RPOP` · `LLEN` · `LRANGE` · `PEXPIREAT` · `INFO` · `OBJECT ENCODING` · `OBJECT IDLETIME` · `MULTI` · `EXEC` · `DISCARD` · `BGREWRITEAOF` · `DEBUG SLEEP` · `CLIENT` / `LATENCY` (stubs for monitoring tools)
 
 ## 🏗️ How it fits together
 
@@ -95,4 +96,4 @@ Every step, every "why", and every question asked along the way is in **[docs/bu
 
 ## 🙏 Credits
 
-Follows the commit history of [DiceDB](https://github.com/DiceDB/dice) by Arpit Bhayani, ported step by step to Java, with deliberate departures (documented in the write-up) wherever real Redis does it differently.
+The early design draws on ideas from [DiceDB](https://github.com/DiceDB/dice) by Arpit Bhayani, and from Redis itself. Where they differ, myredis usually sides with real Redis, and the write-up explains each choice. From here on, it heads in its own direction.
