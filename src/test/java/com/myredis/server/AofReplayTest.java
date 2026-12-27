@@ -88,7 +88,7 @@ class AofReplayTest {
 
     private RequestHandler handlerFor(Path file) {
         Store store = new Store(clock, new Random(42), Integer.MAX_VALUE, EvictionPolicy.ALLKEYS_RANDOM, 0.40);
-        Aof aof = new Aof(file);
+        Aof aof = new Aof(file, Runnable::run);
         return new RequestHandler(store, new Eval(store, clock, aof), aof);
     }
 

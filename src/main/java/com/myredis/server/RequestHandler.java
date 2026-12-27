@@ -95,6 +95,7 @@ final class RequestHandler {
     }
 
     int saveAof() throws IOException {
+        aof.awaitBackgroundRewrite();
         aof.rewrite(store);
         return store.size();
     }

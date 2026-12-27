@@ -180,9 +180,9 @@ class EvalTest {
     }
 
     @Test
-    void bgRewriteAofRepliesOk() {
+    void bgRewriteAofRepliesThatItStarted() {
         eval("SET", "k", "v");
-        assertEquals("+OK\r\n", eval("BGREWRITEAOF"));
+        assertEquals("+Background append only file rewriting started\r\n", eval("BGREWRITEAOF"));
     }
 
     @Test

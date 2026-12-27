@@ -1,7 +1,6 @@
 package com.myredis.core;
 
 import java.io.ByteArrayOutputStream;
-import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.InstantSource;
 import java.util.ArrayList;
@@ -234,12 +233,10 @@ public final class Eval {
     }
 
     private byte[] evalBgRewriteAof() {
-        try {
-            aof.rewrite(store);
-            return Resp.encode("OK", true);
-        } catch (IOException e) {
-            return Resp.encodeError("ERR AOF rewrite failed: " + e.getMessage());
+        if (!aof.rewriteInBackground(store)) {
+            return Resp.encodeError("ERR Background append only file rewriting already in progress");
         }
+        return Resp.encode("Background append only file rewriting started", true);
     }
 
     private byte[] evalIncr(List<String> args) {
