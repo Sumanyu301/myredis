@@ -72,6 +72,16 @@ final class Listpack {
         return value;
     }
 
+    boolean removeFirst(String value) {
+        for (int p = HEADER_BYTES; (bytes[p] & 0xFF) != END; p += entryBytes(p)) {
+            if (valueAt(p).equals(value)) {
+                remove(p, entryBytes(p));
+                return true;
+            }
+        }
+        return false;
+    }
+
     List<String> values() {
         List<String> values = new ArrayList<>(size());
         for (int p = HEADER_BYTES; (bytes[p] & 0xFF) != END; p += entryBytes(p)) {

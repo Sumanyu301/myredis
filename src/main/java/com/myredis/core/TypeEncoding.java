@@ -4,9 +4,16 @@ public final class TypeEncoding {
 
     public static final int TYPE_STRING = 0 << 4;
     public static final int TYPE_LIST = 1 << 4;
+    public static final int TYPE_SET = 2 << 4;
+    public static final int TYPE_ZSET = 3 << 4;
+    public static final int TYPE_HASH = 4 << 4;
+    public static final int TYPE_MODULE = 5 << 4;
 
     public static final int ENCODING_RAW = 0;
     public static final int ENCODING_INT = 1;
+    public static final int ENCODING_HT = 2;
+    public static final int ENCODING_INTSET = 6;
+    public static final int ENCODING_SKIPLIST = 7;
     public static final int ENCODING_EMBSTR = 8;
     public static final int ENCODING_QUICKLIST = 9;
     public static final int ENCODING_LISTPACK = 11;
@@ -43,6 +50,9 @@ public final class TypeEncoding {
     public static String encodingName(byte typeEncoding) {
         return switch (encoding(typeEncoding)) {
             case ENCODING_INT -> "int";
+            case ENCODING_HT -> "hashtable";
+            case ENCODING_INTSET -> "intset";
+            case ENCODING_SKIPLIST -> "skiplist";
             case ENCODING_EMBSTR -> "embstr";
             case ENCODING_QUICKLIST -> "quicklist";
             case ENCODING_LISTPACK -> "listpack";
