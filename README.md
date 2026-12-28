@@ -43,7 +43,7 @@ Port **7379**, so it never clashes with a real Redis on 6379.
 | **Event loop** | One thread serves every client through `java.nio.Selector` (kqueue on macOS, epoll on Linux), just like Redis |
 | **Expiry** | Passive (checked on read) plus active: 20 random keys sampled every 100 ms, Redis's `activeExpireCycle` |
 | **Eviction** | `allkeys-random` and **approximated LRU**: a 24-bit clock per key, sampling 5 keys into a 16-slot eviction pool |
-| **Persistence** | AOF rewrite (`BGREWRITEAOF`), written to a temp file, fsynced and atomically renamed, then replayed on startup |
+| **Persistence** | AOF rewrite (`BGREWRITEAOF`): a point-in-time snapshot is taken on the event loop, then written, fsynced and atomically renamed **on a background thread**, and replayed on startup |
 | **Lists** | A byte-for-byte Redis **listpack** for small lists (one packed array, numbers stored as compact ints). Past 8 KB it becomes a **quicklist**, a linked list of listpacks |
 | **Object encodings** | `int` / `embstr` / `raw` for strings, `listpack` / `quicklist` for lists, decided the way Redis does |
 | **Transactions** | `MULTI` / `EXEC` / `DISCARD` with a per-connection queue. Queuing mistakes abort with `EXECABORT`, and there's no rollback, just like Redis |

@@ -1923,6 +1923,69 @@ head ⇄ [listpack ≤ 8 KB] ⇄ [listpack ≤ 8 KB] ⇄ [listpack ≤ 8 KB] ⇄
 | Each insert copies the byte array | Simple, and shows why big listpacks are split | `realloc` + `memmove` |
 | `LRANGE` walks the list from the start | Fine for now | Same idea; it can start from the tail for negative ranges |
 
+## Lesson 19: BGREWRITEAOF in the background
+
+The **B** in `BGREWRITEAOF` stands for *background*, but until now ours ran on the event loop: build every command, write the file, `fsync`, rename. While the disk worked, **every client froze**. This is the last step of DiceDB's original series (`cc5fd95`).
+
+### How Redis does it: `fork()`
+
+Redis calls `fork()`. The OS clones the process, and the child gets its **own copy of memory at that instant**: a perfect point-in-time snapshot. The child writes the file while the parent keeps serving clients.
+
+The copy is nearly free thanks to **copy-on-write**: parent and child share the same physical memory pages, and a page is only duplicated when one of them writes to it. A 10 GB Redis can fork in milliseconds.
+
+DiceDB's commit calls `fork` straight from Go. It's a direct imitation of Redis, but risky: Go's runtime is multi-threaded, and `fork` only clones the calling thread.
+
+### Why we can't, and what we do instead
+
+The JVM can't `fork()` itself (it's multi-threaded, and Java has no API for it). So we split the job in two:
+
+```
+event loop thread                          aof-rewriter thread
+─────────────────                          ───────────────────
+BGREWRITEAOF
+  snapshot = commands for every live key
+  hand snapshot to the writer   ────────▶  encode RESP
+  reply "+Background … started"            write temp file, fsync
+keep serving clients ⟲                     atomic rename → done
+```
+
+1. **The snapshot is taken on the event loop**, so it's consistent: no command can run halfway through it. Strings are immutable in Java, so the snapshot just keeps references. Lists are copied out into a fresh `List<String>`.
+2. **The slow part runs on a background thread**: encoding, writing megabytes, and waiting for `fsync`. It only ever touches the snapshot, never the live store, so there are still no locks.
+
+It's the same idea as `fork`, done by hand: freeze a consistent view cheaply, then do the expensive I/O elsewhere.
+
+### Measured
+
+A 2,000,000-item list (36.9 MB of AOF):
+
+```
+BGREWRITEAOF reply in 25 ms        ← snapshot on the event loop
+worst PING while rewriting: 2.0 ms ← clients keep being served
+Background AOF rewrite finished (1 commands)
+```
+
+### The rules that keep it safe
+
+- **One rewrite at a time.** A second `BGREWRITEAOF` gets `-ERR Background append only file rewriting already in progress`, Redis's own reply.
+- **Shutdown waits for it.** Shutdown saves synchronously. If a slow background rewrite finished *after* that save, it would rename an **older** snapshot over the newer file and lose data. So `saveAof()` first waits for any running rewrite, then saves. There's a test that recreates the race with a writer that sleeps 300 ms.
+- **The writer is injectable.** Tests pass `Runnable::run` (write immediately) or a list that collects the task (write later, when the test says), so "replies before writing" and "the snapshot is point-in-time" are tested without timing guesses.
+
+### Still missing vs Redis
+
+Redis also logs **every write command** to the AOF as it happens (`appendonly yes` with `appendfsync everysec`), so even `kill -9` loses at most a second. We only save on rewrite and on shutdown. Real incremental AOF is a good future lesson.
+
+### Decisions
+
+| Decision | Why | Redis / DiceDB does |
+| --- | --- | --- |
+| Snapshot on the loop, write on a thread | The JVM can't fork; the snapshot stays consistent with no locks | Redis: `fork()` + copy-on-write. DiceDB: raw `fork` syscall from Go |
+| One rewrite at a time | Two writers would race on the same file | Same as Redis |
+| Shutdown awaits the background rewrite | An older snapshot must never overwrite a newer one | Redis: kills the child, then saves |
+| Reply `+Background append only file rewriting started` | Same text as Redis | DiceDB: `+OK` |
+
+**Q: Have we implemented geospatial queries?**
+Not yet. Redis has no separate geo type: `GEOADD` stores each place in a **sorted set**, using a 52-bit **geohash** of its latitude and longitude as the score. Nearby places get nearby scores, so `GEOSEARCH` is a few range scans on the sorted set plus a distance check. So geo comes right after sorted sets.
+
 ## Coming next
 
 The next lessons follow DiceDB's commit order. Each one gets written up here once it's built.
@@ -1930,7 +1993,9 @@ The next lessons follow DiceDB's commit order. Each one gets written up here onc
 | Next lesson | DiceDB commit | The idea |
 | --- | --- | --- |
 | WATCH | later | Optimistic locking: cancel a transaction if a watched key changed |
-| Background AOF rewrite | cc5fd95 | Move `BGREWRITEAOF` off the event loop thread |
+| Hashes, sets, sorted sets | Redis 7 | Each with its compact encoding: listpack → hashtable, intset → hashtable, listpack → skiplist |
+| Geospatial (`GEOADD`, `GEOSEARCH`, `GEODIST`) | Redis | Geohash scores on a sorted set |
+| Incremental AOF | Redis | Log every write as it happens (`appendfsync everysec`) |
 
 ## Decision log
 
@@ -1938,6 +2003,7 @@ Every choice where we did something different from DiceDB, or picked between rea
 
 | Lesson | Decision | Why | DiceDB / Redis does |
 | --- | --- | --- | --- |
+| 19 | Snapshot on the event loop, write on a background thread | The JVM cannot fork; no locks needed | Redis: fork + copy-on-write. DiceDB: raw fork syscall |
 | 18 | Byte-level listpack + quicklist of listpacks (8 KB nodes) | Same layout and limits as Redis 7 | Same as Redis. DiceDB: no lists at this point |
 | 17 | Command table with arity; queuing errors make EXEC abort | Never run a half-valid batch | Same as Redis. DiceDB: queues anything |
 | 16 | Shutdown hook only sets a flag; the event loop saves and exits | One thread owns the store, so no locks | Same as Redis. DiceDB: atomic status + spin-wait |
