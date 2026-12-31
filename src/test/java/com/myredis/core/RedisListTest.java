@@ -37,4 +37,19 @@ class RedisListTest {
         assertEquals("0", list.popTail());
         assertEquals(28, list.size());
     }
+
+    @Test
+    void aRangeAcrossManyNodesMatchesTheFullList() {
+        RedisList list = new RedisList(64);
+        for (int i = 0; i < 1_000; i++) {
+            list.pushTail("v" + i);
+        }
+        List<String> all = list.values();
+        for (long[] range : new long[][] {{0, 99}, {5, 5}, {37, 412}, {-100, -1}, {990, 5000}, {-5000, 3}}) {
+            int size = all.size();
+            int from = (int) (range[0] < 0 ? Math.max(0, size + range[0]) : range[0]);
+            int to = (int) (range[1] < 0 ? size + range[1] : Math.min(range[1], size - 1));
+            assertEquals(all.subList(from, to + 1), list.range(range[0], range[1]));
+        }
+    }
 }

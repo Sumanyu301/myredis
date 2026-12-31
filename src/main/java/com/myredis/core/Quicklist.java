@@ -90,6 +90,22 @@ final class Quicklist {
         return values;
     }
 
+    List<String> range(int from, int to) {
+        List<String> values = new ArrayList<>(to - from + 1);
+        int index = 0;
+        for (Node node = head; node != null && index <= to; node = node.next) {
+            int count = node.listpack.size();
+            if (index + count > from) {
+                List<String> nodeValues = node.listpack.values();
+                int first = Math.max(0, from - index);
+                int last = Math.min(count - 1, to - index);
+                values.addAll(nodeValues.subList(first, last + 1));
+            }
+            index += count;
+        }
+        return values;
+    }
+
     Listpack soleListpackIfSmallerThan(int bytes) {
         if (nodeCount == 1 && head.listpack.totalBytes() < bytes) {
             return head.listpack;

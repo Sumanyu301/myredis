@@ -67,7 +67,10 @@ public final class RedisList {
         if (from > to || from >= size) {
             return List.of();
         }
-        return values().subList((int) from, (int) to + 1);
+        if (quicklist != null) {
+            return quicklist.range((int) from, (int) to);
+        }
+        return listpack.values().subList((int) from, (int) to + 1);
     }
 
     private void growIntoQuicklistIfFull(String value) {
