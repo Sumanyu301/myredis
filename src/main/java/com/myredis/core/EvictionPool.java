@@ -5,7 +5,7 @@ import java.util.List;
 
 final class EvictionPool {
 
-    private record Candidate(String key, int lastAccessedStamp) {}
+    private record Candidate(String key, long score) {}
 
     private final int capacity;
     private final List<Candidate> leastIdleFirst = new ArrayList<>();
@@ -15,19 +15,22 @@ final class EvictionPool {
     }
 
     void offer(String key, int lastAccessedStamp, int nowStamp) {
+        offerScore(key, LruClock.idleSeconds(nowStamp, lastAccessedStamp));
+    }
+
+    void offerScore(String key, long score) {
         if (contains(key)) {
             return;
         }
-        int idle = LruClock.idleSeconds(nowStamp, lastAccessedStamp);
         boolean full = leastIdleFirst.size() == capacity;
-        if (full && idle <= idleOf(leastIdleFirst.get(0), nowStamp)) {
+        if (full && score <= leastIdleFirst.get(0).score()) {
             return;
         }
         int position = 0;
-        while (position < leastIdleFirst.size() && idleOf(leastIdleFirst.get(position), nowStamp) < idle) {
+        while (position < leastIdleFirst.size() && leastIdleFirst.get(position).score() < score) {
             position++;
         }
-        leastIdleFirst.add(position, new Candidate(key, lastAccessedStamp));
+        leastIdleFirst.add(position, new Candidate(key, score));
         if (leastIdleFirst.size() > capacity) {
             leastIdleFirst.remove(0);
         }
@@ -55,9 +58,5 @@ final class EvictionPool {
             }
         }
         return false;
-    }
-
-    private static int idleOf(Candidate candidate, int nowStamp) {
-        return LruClock.idleSeconds(nowStamp, candidate.lastAccessedStamp());
     }
 }

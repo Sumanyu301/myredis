@@ -25,22 +25,25 @@ class BackgroundRewriteTest {
     private final List<Runnable> pendingWrites = new ArrayList<>();
 
     @Test
-    void theRewriteRepliesAtOnceAndWritesLater() {
+    void theRewriteRepliesAtOnceAndWritesLater() throws IOException {
         Path file = dir.resolve("later.aof");
-        Eval eval = evalWith(new Aof(file, pendingWrites::add));
+        Aof aof = new Aof(file, pendingWrites::add);
+        Eval eval = evalWith(aof);
         run(eval, "SET", "k", "v");
 
         assertEquals("+Background append only file rewriting started\r\n", run(eval, "BGREWRITEAOF"));
-        assertFalse(Files.exists(file));
+        assertFalse(Files.exists(file.resolveSibling("later.aof.tmp")));
 
         pendingWrites.forEach(Runnable::run);
+        aof.tick(store);
         assertTrue(Files.exists(file));
     }
 
     @Test
-    void theFileHoldsTheDataAsItWasWhenTheRewriteStarted() throws IOException {
+    void writesMadeDuringTheRewriteAreAppendedAfterTheSnapshot() throws IOException {
         Path file = dir.resolve("snapshot.aof");
-        Eval eval = evalWith(new Aof(file, pendingWrites::add));
+        Aof aof = new Aof(file, pendingWrites::add);
+        Eval eval = evalWith(aof);
         run(eval, "SET", "before", "1");
         run(eval, "RPUSH", "q", "a");
         run(eval, "BGREWRITEAOF");
@@ -48,15 +51,17 @@ class BackgroundRewriteTest {
         run(eval, "SET", "after", "2");
         run(eval, "RPUSH", "q", "b");
         pendingWrites.forEach(Runnable::run);
+        aof.tick(store);
 
         String saved = Files.readString(file, ISO_8859_1);
-        assertTrue(saved.contains("before"));
-        assertFalse(saved.contains("after"));
-        assertTrue(saved.contains("*3\r\n$5\r\nRPUSH\r\n$1\r\nq\r\n$1\r\na\r\n"));
+        int snapshotEnd = saved.indexOf("*3\r\n$5\r\nRPUSH\r\n$1\r\nq\r\n$1\r\na\r\n");
+        assertTrue(saved.indexOf("before") >= 0 && snapshotEnd >= 0);
+        assertTrue(saved.indexOf("after") > snapshotEnd);
+        assertTrue(saved.endsWith("*3\r\n$5\r\nRPUSH\r\n$1\r\nq\r\n$1\r\nb\r\n"));
     }
 
     @Test
-    void onlyOneRewriteRunsAtATime() {
+    void onlyOneRewriteRunsAtATime() throws IOException {
         Aof aof = new Aof(dir.resolve("once.aof"), pendingWrites::add);
         Eval eval = evalWith(aof);
         run(eval, "BGREWRITEAOF");
@@ -66,6 +71,7 @@ class BackgroundRewriteTest {
 
         pendingWrites.forEach(Runnable::run);
         assertFalse(aof.isRewriting());
+        aof.tick(store);
     }
 
     @Test

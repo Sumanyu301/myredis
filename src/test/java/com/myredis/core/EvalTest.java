@@ -212,7 +212,7 @@ class EvalTest {
     @Test
     void objectEncodingOfMissingKeyIsNilAndBadSubcommandErrors() {
         assertEquals("$-1\r\n", eval("OBJECT", "ENCODING", "missing"));
-        assertEquals("-ERR unknown subcommand 'FREQ'. Try OBJECT HELP.\r\n", eval("OBJECT", "FREQ", "k"));
+        assertEquals("-ERR unknown subcommand 'NOPE'. Try OBJECT HELP.\r\n", eval("OBJECT", "NOPE", "k"));
         assertEquals("-ERR wrong number of arguments for 'object' command\r\n", eval("OBJECT"));
     }
 

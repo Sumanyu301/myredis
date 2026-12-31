@@ -1,6 +1,7 @@
 package com.myredis.server;
 
 import com.myredis.config.Config;
+import com.myredis.config.ServerOptions;
 import com.myredis.core.Aof;
 import com.myredis.core.Eval;
 import com.myredis.core.RedisCmd;
@@ -10,6 +11,7 @@ import com.myredis.core.Transaction;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Path;
 import java.time.InstantSource;
 import java.util.random.RandomGenerator;
@@ -30,13 +32,21 @@ final class RequestHandler {
     }
 
     static RequestHandler withSystemClock() {
-        return withSystemClock(Path.of(Config.AOF_FILE));
+        return create(ServerOptions.defaults());
     }
 
     static RequestHandler withSystemClock(Path aofFile) {
+        ServerOptions defaults = ServerOptions.defaults();
+        return create(new ServerOptions(defaults.host(), defaults.port(), defaults.keysLimit(),
+                defaults.evictionPolicy(), aofFile, defaults.fsyncPolicy()));
+    }
+
+    static RequestHandler create(ServerOptions options) {
         InstantSource clock = InstantSource.system();
-        Store store = new Store(clock, RandomGenerator.getDefault(), Config.KEYS_LIMIT, Config.EVICTION_POLICY, Config.EVICTION_RATIO);
-        Aof aof = new Aof(aofFile);
+        Store store = new Store(clock, RandomGenerator.getDefault(), options.effectiveKeysLimit(),
+                options.evictionPolicy(), Config.EVICTION_RATIO);
+        Aof aof = new Aof(options.aofFile());
+        aof.setFsyncPolicy(options.fsyncPolicy());
         return new RequestHandler(store, new Eval(store, clock, aof), aof);
     }
 
@@ -67,15 +77,62 @@ final class RequestHandler {
             replies.writeBytes(execute(decoded.value(), transaction));
         }
         buffer.discard(consumed);
+        tick();
         return replies.toByteArray();
     }
 
     int replayAof() throws IOException {
-        QueryBuffer saved = new QueryBuffer();
         byte[] bytes = aof.read();
-        saved.append(bytes, bytes.length);
-        handle(saved);
+        Transaction transaction = new Transaction();
+        int consumed = 0;
+        int transactionStart = -1;
+        eval.setLoading(true);
+        try {
+            while (consumed < bytes.length) {
+                if (bytes[consumed] == '\r' || bytes[consumed] == '\n') {
+                    consumed++;
+                    continue;
+                }
+                Resp.Decoded decoded;
+                try {
+                    decoded = Resp.decodeOne(bytes, consumed);
+                } catch (IllegalArgumentException e) {
+                    break;
+                }
+                RedisCmd cmd = RedisCmd.fromTokens(Resp.toArrayString(decoded.value()));
+                if (cmd.cmd().equals("MULTI")) {
+                    transactionStart = consumed;
+                }
+                eval.evalAndRespond(cmd, transaction);
+                consumed += decoded.delta();
+                if (cmd.cmd().equals("EXEC")) {
+                    transactionStart = -1;
+                }
+            }
+        } finally {
+            eval.setLoading(false);
+        }
+        int valid = transactionStart >= 0 ? transactionStart : consumed;
+        if (valid < bytes.length) {
+            System.out.println("!!! The AOF ends with " + (bytes.length - valid)
+                    + " bytes of an unfinished write; truncating it to the last complete command");
+            aof.truncate(valid);
+        } else {
+            aof.markLoaded();
+        }
         return store.size();
+    }
+
+    void tick() {
+        try {
+            aof.tick(store);
+        } catch (IOException e) {
+            throw new UncheckedIOException("AOF tick failed", e);
+        }
+    }
+
+    void forget(Transaction transaction) {
+        eval.forget(transaction);
     }
 
     private byte[] execute(Object value, Transaction transaction) {
@@ -95,8 +152,7 @@ final class RequestHandler {
     }
 
     int saveAof() throws IOException {
-        aof.awaitBackgroundRewrite();
-        aof.rewrite(store);
+        aof.syncAndClose();
         return store.size();
     }
 

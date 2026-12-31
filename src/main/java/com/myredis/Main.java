@@ -1,6 +1,6 @@
 package com.myredis;
 
-import com.myredis.config.Config;
+import com.myredis.config.ServerOptions;
 import com.myredis.server.AsyncTcpServer;
 
 import java.io.IOException;
@@ -11,7 +11,15 @@ public class Main {
     private static final long SHUTDOWN_GRACE_SECONDS = 30;
 
     public static void main(String[] args) throws IOException {
-        AsyncTcpServer server = new AsyncTcpServer(Config.HOST, Config.PORT);
+        ServerOptions options;
+        try {
+            options = ServerOptions.parse(args);
+        } catch (IllegalArgumentException e) {
+            System.err.println(e.getMessage());
+            System.exit(args.length > 0 && (args[0].equals("--help") || args[0].equals("-h")) ? 0 : 2);
+            return;
+        }
+        AsyncTcpServer server = AsyncTcpServer.create(options);
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             server.requestShutdown();
             try {

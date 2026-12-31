@@ -1,5 +1,6 @@
 package com.myredis.server;
 
+import com.myredis.config.ServerOptions;
 import com.myredis.config.Config;
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -29,6 +30,10 @@ public class AsyncTcpServer {
 
     public AsyncTcpServer(String host, int port) {
         this(host, port, RequestHandler.withSystemClock());
+    }
+
+    public static AsyncTcpServer create(ServerOptions options) {
+        return new AsyncTcpServer(options.host(), options.port(), RequestHandler.create(options));
     }
 
     AsyncTcpServer(String host, int port, RequestHandler handler) {
@@ -96,6 +101,7 @@ public class AsyncTcpServer {
                     deleteExpiredKeys();
                     nextExpiryCycleNanos = System.nanoTime() + ACTIVE_EXPIRY_INTERVAL_NANOS;
                 }
+                handler.tick();
 
                 // readyKeys: one key per registered socket that needs attention now, not the clients waiting to be accepted.
                 // The server key means "someone is waiting, accept them"; a client key means "this client sent data".
@@ -117,7 +123,7 @@ public class AsyncTcpServer {
     }
 
     private void shutDown(Selector selector) throws IOException {
-        System.out.println("Shutting down: saving keys to the AOF");
+        System.out.println("Shutting down: flushing and fsyncing the AOF");
         int saved = handler.saveAof();
         for (SelectionKey key : selector.keys()) {
             if (key.channel() instanceof SocketChannel) {
@@ -185,6 +191,9 @@ public class AsyncTcpServer {
     }
 
     private void disconnect(SelectionKey key) {
+        if (key.attachment() instanceof Connection connection) {
+            handler.forget(connection.transaction());
+        }
         key.cancel();
         try {
             key.channel().close();

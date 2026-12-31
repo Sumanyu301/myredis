@@ -56,6 +56,13 @@ public final class Resp {
         return out.toByteArray();
     }
 
+    public static byte[] encodeArrayOfReplies(List<byte[]> replies) {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        out.writeBytes(("*" + replies.size() + "\r\n").getBytes(ISO_8859_1));
+        replies.forEach(out::writeBytes);
+        return out.toByteArray();
+    }
+
     public static byte[] encodeError(String message) {
         return ("-" + message + "\r\n").getBytes(ISO_8859_1);
     }

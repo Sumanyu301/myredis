@@ -2,8 +2,11 @@ package com.myredis.core;
 
 import java.time.InstantSource;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.Map;
+import java.util.Set;
+import java.util.function.Consumer;
 import java.util.function.BiConsumer;
 import java.util.random.RandomGenerator;
 
@@ -19,10 +22,12 @@ public final class Store {
     private final RandomKeySet allKeys = new RandomKeySet();
     private final RandomKeySet expiringKeys = new RandomKeySet();
     private final EvictionPool evictionPool = new EvictionPool(EVICTION_POOL_SIZE);
+    private final Map<String, Set<Transaction>> watchers = new HashMap<>();
+    private Consumer<String> onExpiredOrEvicted = key -> {};
     private final InstantSource clock;
     private final RandomGenerator random;
     private final int keysLimit;
-    private final EvictionPolicy evictionPolicy;
+    private EvictionPolicy evictionPolicy;
     private final double evictionRatio;
 
     public Store(InstantSource clock, RandomGenerator random, int keysLimit, EvictionPolicy evictionPolicy, double evictionRatio) {
@@ -34,10 +39,16 @@ public final class Store {
     }
 
     public void put(String key, RedisObject object) {
-        if (!data.containsKey(key) && data.size() >= keysLimit) {
+        RedisObject old = data.get(key);
+        if (old == null && data.size() >= keysLimit) {
             evict();
         }
-        object.touch(nowStamp());
+        if (evictionPolicy == EvictionPolicy.ALLKEYS_LFU) {
+            long now = clock.millis();
+            object.touch(old == null ? Lfu.initial(now) : old.lastAccessedStamp());
+        } else {
+            object.touch(nowStamp());
+        }
         evictionPool.forget(key);
         data.put(key, object);
         allKeys.add(key);
@@ -51,7 +62,9 @@ public final class Store {
     public RedisObject get(String key) {
         RedisObject object = peek(key);
         if (object != null) {
-            object.touch(nowStamp());
+            object.touch(evictionPolicy == EvictionPolicy.ALLKEYS_LFU
+                    ? Lfu.touched(object.lastAccessedStamp(), clock.millis(), random)
+                    : nowStamp());
             evictionPool.forget(key);
         }
         return object;
@@ -60,14 +73,67 @@ public final class Store {
     public RedisObject peek(String key) {
         RedisObject object = data.get(key);
         if (object != null && object.isExpiredAt(clock.millis())) {
-            remove(key);
+            removeAndAnnounce(key);
             return null;
         }
         return object;
     }
 
+    public void onExpiredOrEvicted(Consumer<String> listener) {
+        this.onExpiredOrEvicted = listener;
+    }
+
+    public void watch(String key, Transaction transaction) {
+        if (transaction.isWatching(key)) {
+            return;
+        }
+        transaction.watch(key, peek(key) != null);
+        watchers.computeIfAbsent(key, k -> new HashSet<>()).add(transaction);
+    }
+
+    public void unwatchAll(Transaction transaction) {
+        for (String key : transaction.watched()) {
+            Set<Transaction> watching = watchers.get(key);
+            if (watching != null) {
+                watching.remove(transaction);
+                if (watching.isEmpty()) {
+                    watchers.remove(key);
+                }
+            }
+        }
+        transaction.clearWatches();
+    }
+
+    public void signalModified(String key) {
+        Set<Transaction> watching = watchers.get(key);
+        if (watching != null) {
+            watching.forEach(Transaction::markDirty);
+        }
+    }
+
+    public boolean hasExpired(String key) {
+        RedisObject object = data.get(key);
+        return object != null && object.isExpiredAt(clock.millis());
+    }
+
+    int watchedKeyCount() {
+        return watchers.size();
+    }
+
     public int idleSeconds(String key) {
         return LruClock.idleSeconds(nowStamp(), data.get(key).lastAccessedStamp());
+    }
+
+    public int frequency(String key) {
+        return Lfu.counter(data.get(key).lastAccessedStamp(), clock.millis());
+    }
+
+    public EvictionPolicy evictionPolicy() {
+        return evictionPolicy;
+    }
+
+    public void setEvictionPolicy(EvictionPolicy policy) {
+        this.evictionPolicy = policy;
     }
 
     public boolean delete(String key) {
@@ -105,7 +171,7 @@ public final class Store {
             for (int i = 0; i < sampled && expiringKeys.size() > 0; i++) {
                 String key = expiringKeys.randomKey(random);
                 if (data.get(key).isExpiredAt(now)) {
-                    remove(key);
+                    removeAndAnnounce(key);
                     deleted++;
                 }
             }
@@ -122,11 +188,11 @@ public final class Store {
         switch (evictionPolicy) {
             case SIMPLE_FIRST -> evictFirst();
             case ALLKEYS_RANDOM -> evictAllKeysRandom();
-            case ALLKEYS_LRU -> evictAllKeysLru();
+            case ALLKEYS_LRU, ALLKEYS_LFU -> evictFromPool();
         }
     }
 
-    private void evictAllKeysLru() {
+    private void evictFromPool() {
         int toEvict = Math.max(1, (int) (keysLimit * evictionRatio));
         for (int i = 0; i < toEvict && allKeys.size() > 0; i++) {
             sampleIntoEvictionPool();
@@ -134,7 +200,7 @@ public final class Store {
             if (idlest == null) {
                 return;
             }
-            remove(idlest);
+            removeAndAnnounce(idlest);
         }
     }
 
@@ -152,7 +218,12 @@ public final class Store {
     }
 
     private void offerToEvictionPool(String key, int now) {
-        evictionPool.offer(key, data.get(key).lastAccessedStamp(), now);
+        int stamp = data.get(key).lastAccessedStamp();
+        if (evictionPolicy == EvictionPolicy.ALLKEYS_LFU) {
+            evictionPool.offerScore(key, Lfu.MAX_COUNTER - Lfu.counter(stamp, clock.millis()));
+        } else {
+            evictionPool.offer(key, stamp, now);
+        }
     }
 
     private int nowStamp() {
@@ -162,18 +233,24 @@ public final class Store {
     private void evictAllKeysRandom() {
         int toEvict = Math.max(1, (int) (keysLimit * evictionRatio));
         for (int i = 0; i < toEvict && allKeys.size() > 0; i++) {
-            remove(allKeys.randomKey(random));
+            removeAndAnnounce(allKeys.randomKey(random));
         }
     }
 
     private void evictFirst() {
         Iterator<String> keys = data.keySet().iterator();
         if (keys.hasNext()) {
-            remove(keys.next());
+            removeAndAnnounce(keys.next());
         }
     }
 
+    private void removeAndAnnounce(String key) {
+        remove(key);
+        onExpiredOrEvicted.accept(key);
+    }
+
     private void remove(String key) {
+        signalModified(key);
         data.remove(key);
         allKeys.remove(key);
         expiringKeys.remove(key);

@@ -82,6 +82,124 @@ class AofReplayTest {
     }
 
     @Test
+    void setsSurviveARestartWithTheirEncoding() throws IOException {
+        Path file = dir.resolve("sets.aof");
+        RequestHandler before = handlerFor(file);
+        send(before, "*5\r\n$4\r\nSADD\r\n$4\r\nnums\r\n$1\r\n3\r\n$1\r\n1\r\n$1\r\n2\r\n");
+        send(before, "*4\r\n$4\r\nSADD\r\n$5\r\nwords\r\n$2\r\nhi\r\n$1\r\n9\r\n");
+        send(before, "*1\r\n$12\r\nBGREWRITEAOF\r\n");
+
+        RequestHandler after = handlerFor(file);
+        assertEquals(2, after.replayAof());
+
+        assertEquals("*3\r\n$1\r\n1\r\n$1\r\n2\r\n$1\r\n3\r\n", send(after, "*2\r\n$8\r\nSMEMBERS\r\n$4\r\nnums\r\n"));
+        assertEquals("$6\r\nintset\r\n", send(after, "*3\r\n$6\r\nOBJECT\r\n$8\r\nENCODING\r\n$4\r\nnums\r\n"));
+        assertEquals("$8\r\nlistpack\r\n", send(after, "*3\r\n$6\r\nOBJECT\r\n$8\r\nENCODING\r\n$5\r\nwords\r\n"));
+    }
+
+    @Test
+    void sortedSetsSurviveARestartWithTheirScores() throws IOException {
+        Path file = dir.resolve("zsets.aof");
+        RequestHandler before = handlerFor(file);
+        send(before, "*6\r\n$4\r\nZADD\r\n$1\r\nz\r\n$3\r\n2.5\r\n$1\r\nb\r\n$1\r\n1\r\n$1\r\na\r\n");
+        send(before, "*1\r\n$12\r\nBGREWRITEAOF\r\n");
+
+        RequestHandler after = handlerFor(file);
+        assertEquals(1, after.replayAof());
+
+        assertEquals("*4\r\n$1\r\na\r\n$1\r\n1\r\n$1\r\nb\r\n$3\r\n2.5\r\n", send(after, "*5\r\n$6\r\nZRANGE\r\n$1\r\nz\r\n$1\r\n0\r\n$2\r\n-1\r\n$10\r\nWITHSCORES\r\n"));
+    }
+
+    @Test
+    void geoPointsSurviveARestartBecauseTheyAreJustSortedSetScores() throws IOException {
+        Path file = dir.resolve("geo.aof");
+        RequestHandler before = handlerFor(file);
+        send(before, "*5\r\n$6\r\nGEOADD\r\n$1\r\ng\r\n$9\r\n13.361389\r\n$9\r\n38.115556\r\n$7\r\nPalermo\r\n");
+        send(before, "*1\r\n$12\r\nBGREWRITEAOF\r\n");
+
+        RequestHandler after = handlerFor(file);
+        assertEquals(1, after.replayAof());
+        assertEquals("$16\r\n3479099956230698\r\n", send(after, "*3\r\n$6\r\nZSCORE\r\n$1\r\ng\r\n$7\r\nPalermo\r\n"));
+    }
+
+    @Test
+    void hashesSurviveARestart() throws IOException {
+        Path file = dir.resolve("hash.aof");
+        RequestHandler before = handlerFor(file);
+        send(before, "*6\r\n$4\r\nHSET\r\n$1\r\nh\r\n$4\r\nname\r\n$3\r\nann\r\n$3\r\nage\r\n$2\r\n30\r\n");
+        send(before, "*1\r\n$12\r\nBGREWRITEAOF\r\n");
+
+        RequestHandler after = handlerFor(file);
+        assertEquals(1, after.replayAof());
+        assertEquals("*4\r\n$4\r\nname\r\n$3\r\nann\r\n$3\r\nage\r\n$2\r\n30\r\n", send(after, "*2\r\n$7\r\nHGETALL\r\n$1\r\nh\r\n"));
+    }
+
+    @Test
+    void aHyperLogLogSurvivesARestartAsABinaryString() throws IOException {
+        Path file = dir.resolve("hll.aof");
+        RequestHandler before = handlerFor(file);
+        send(before, "*5\r\n$5\r\nPFADD\r\n$1\r\nh\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nc\r\n");
+        String bytesBefore = send(before, "*2\r\n$3\r\nGET\r\n$1\r\nh\r\n");
+        send(before, "*1\r\n$12\r\nBGREWRITEAOF\r\n");
+
+        RequestHandler after = handlerFor(file);
+        assertEquals(1, after.replayAof());
+        assertEquals(bytesBefore, send(after, "*2\r\n$3\r\nGET\r\n$1\r\nh\r\n"));
+        assertEquals(":3\r\n", send(after, "*2\r\n$7\r\nPFCOUNT\r\n$1\r\nh\r\n"));
+    }
+
+    @Test
+    void everyWriteReachesTheFileBeforeItsReplyAndSurvivesARestart() throws IOException {
+        Path file = dir.resolve("live.aof");
+        RequestHandler before = handlerFor(file);
+        send(before, "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n");
+        send(before, "*3\r\n$5\r\nRPUSH\r\n$1\r\nq\r\n$1\r\na\r\n");
+        assertTrue(Files.readString(file, ISO_8859_1).endsWith("*3\r\n$5\r\nRPUSH\r\n$1\r\nq\r\n$1\r\na\r\n"));
+
+        long size = Files.size(file);
+        RequestHandler after = handlerFor(file);
+        assertEquals(2, after.replayAof());
+        assertEquals(size, Files.size(file));
+        assertEquals("$1\r\nv\r\n", send(after, "*2\r\n$3\r\nGET\r\n$1\r\nk\r\n"));
+    }
+
+    @Test
+    void aHalfWrittenLastCommandIsCutOffOnLoad() throws IOException {
+        Path file = dir.resolve("torn.aof");
+        String whole = "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n";
+        Files.writeString(file, whole + "*3\r\n$3\r\nSET\r\n$1\r\nx\r\n$5\r\nhal", ISO_8859_1);
+
+        RequestHandler after = handlerFor(file);
+        assertEquals(1, after.replayAof());
+        assertEquals(whole, Files.readString(file, ISO_8859_1));
+        send(after, "*3\r\n$3\r\nSET\r\n$1\r\nz\r\n$1\r\n1\r\n");
+        assertEquals(2, handlerFor(file).replayAof());
+    }
+
+    @Test
+    void aTransactionWithoutItsExecIsRolledBackOnLoad() throws IOException {
+        Path file = dir.resolve("multi.aof");
+        String whole = "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n";
+        Files.writeString(file, whole + "*1\r\n$5\r\nMULTI\r\n*3\r\n$3\r\nSET\r\n$1\r\nx\r\n$1\r\n1\r\n", ISO_8859_1);
+
+        assertEquals(1, handlerFor(file).replayAof());
+        assertEquals(whole, Files.readString(file, ISO_8859_1));
+    }
+
+    @Test
+    void aBloomFilterSurvivesARewriteAndARestart() throws IOException {
+        Path file = dir.resolve("bloom.aof");
+        RequestHandler before = handlerFor(file);
+        send(before, "*4\r\n$7\r\nBF.MADD\r\n$4\r\nseen\r\n$1\r\na\r\n$1\r\nb\r\n");
+        send(before, "*1\r\n$12\r\nBGREWRITEAOF\r\n");
+
+        RequestHandler after = handlerFor(file);
+        assertEquals(1, after.replayAof());
+        assertEquals(":2\r\n", send(after, "*2\r\n$7\r\nBF.CARD\r\n$4\r\nseen\r\n"));
+        assertEquals(":1\r\n", send(after, "*3\r\n$9\r\nBF.EXISTS\r\n$4\r\nseen\r\n$1\r\nb\r\n"));
+    }
+
+    @Test
     void replayWithNoFileStartsEmpty() throws IOException {
         assertEquals(0, handlerFor(dir.resolve("missing.aof")).replayAof());
     }
