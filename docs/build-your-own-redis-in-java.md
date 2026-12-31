@@ -1,6 +1,6 @@
 # Build Your Own Redis in Java
 
-Last updated: 2026-12-25
+Last updated: 2026-12-28
 
 ## Introduction
 
@@ -23,6 +23,100 @@ Each lesson has the same shape:
 | `config` | `Config` | Host, port 7379, key limit, AOF file name |
 | `core` | `Resp`, `RedisCmd`, `Eval`, `Store`, `RedisObject`, `ExpiringKeys`, `Aof`, `TypeEncoding` | Protocol, commands, data and expiry |
 | `server` | `SyncTcpServer`, `AsyncTcpServer`, `RequestHandler`, `QueryBuffer` | Networking, the event loop, pipelining |
+
+## The big picture: the whole mental model on one page
+
+Read this first. Every lesson below zooms into one box on this page.
+
+### Redis in one sentence
+
+**One thread runs a loop: wait for any socket to have data, parse the command, run it against an in-memory hash map, write the reply.** Everything else either keeps memory in check, keeps data safe on disk, or makes values smaller.
+
+### The life of one command
+
+```
+redis-cli ──TCP──▶ NIO Selector (one thread waits on every socket)
+                        │ "socket 7 has bytes"
+                        ▼
+                   QueryBuffer (per client: keeps half-received commands)
+                        │ RESP bytes → ["SET","k","v"]
+                        ▼
+                   Transaction? ── inside MULTI → queue it, reply +QUEUED
+                        │ no
+                        ▼
+                   Eval (the command switch) ──▶ Store (HashMap<String, RedisObject>)
+                        │                           ├─ expiry: passive + active sampling
+                        │                           └─ eviction: random, approximated LRU or LFU
+                        ▼
+                   RESP reply bytes ──▶ back to the same socket
+```
+
+### The eight big questions, and our answers
+
+| Question | Our answer | Why this way | Lessons |
+| --- | --- | --- | --- |
+| **How do client and server talk?** | RESP: `*3\r\n$3\r\nSET…`, length-prefixed | Easy to parse, binary safe, and `redis-cli` already speaks it | 2, 3, 11 |
+| **How does one server handle thousands of clients?** | One thread + an NIO `Selector` (epoll / kqueue underneath) | No locks, no context switches. Redis is limited by memory and network, not CPU | 4, 5, 10 |
+| **Where does the data live?** | A `HashMap` of key → `RedisObject` (type, encoding, expiry, LRU clock, value) | O(1) lookups. The object header lets one key hold any type | 6, 13 |
+| **How do keys expire?** | **Passive** (checked on read) + **active** (sample 20 keys with a TTL, repeat if over 25% were expired) | Exact expiry would need a timer per key. Sampling is cheap and good enough | 7, 8 |
+| **What happens when memory is full?** | **Evict**: random, **approximated LRU** (sample 5 keys into a 16-slot pool, evict the idlest), or **LFU** (a log counter in the same 24 bits, evict the least used) | True LRU needs a linked list through every key. Sampling gets close for 3 bytes a key | 9, 14, 15, 26 |
+| **How does data survive a restart?** | **AOF**: every write is appended **before its reply** and fsynced once a second (`appendfsync everysec`). A background rewrite compacts it (snapshot + a buffer of writes made meanwhile → temp file → atomic rename). A torn tail is truncated on load | Commands are the simplest format. `write()` survives a process crash, `fsync()` survives a power cut. Background means clients never freeze | 12, 19, 28 |
+| **How do we stop without losing data?** | The shutdown hook only flags and wakes the loop. The loop finishes, waits for any background rewrite, flushes and fsyncs the AOF, closes clients | Only the loop thread may touch the store | 16 |
+| **How do several commands run as one?** | `MULTI` queues, `EXEC` runs them back to back, with no rollback. `WATCH` cancels `EXEC` if a watched key changed (optimistic locking) | One thread means nothing can interleave inside `EXEC`; `WATCH` covers the gap between reading and `MULTI` | 17, 27 |
+
+### How values are stored: small means packed, big means pointers
+
+Every type has a **compact encoding** for small values and a **general one** for big values. Redis switches by itself, and `OBJECT ENCODING` shows which one a key uses.
+
+| Type | Small | Switches when | Big | Lessons |
+| --- | --- | --- | --- | --- |
+| String | `int` (a number), `embstr` (≤ 44 bytes, one allocation with its header) | Not a number / longer than 44 bytes / first `APPEND` | `raw`: an SDS that doubles its spare room as it grows | 13, 24 |
+| List | `listpack`: one byte array, no pointers | Over 8 KB (and back below 4 KB) | `quicklist`: a linked list of 8 KB listpacks | 18 |
+| Set | `intset`: sorted numbers, binary search, 2/4/8 bytes each | A string arrives / over 512 numbers | `listpack` (≤ 128 members, each ≤ 64 bytes), then `hashtable` | 20 |
+| Sorted set | `listpack`: member, score, member, score… sorted | Over 128 members / a member over 64 bytes | `skiplist` + hash map (O(log n) order, O(1) score) | 21 |
+| Hash | `listpack`: field, value, field, value… | Over 128 fields / a field or value over 64 bytes | our own `Dict` with **incremental rehashing** | 23 |
+| Geo | *not a type*: a sorted set whose score is a 52-bit geohash | — | — | 22 |
+| HyperLogLog | *a string*: sparse run-length opcodes | Over 3,000 bytes / a register over 32 | dense: 16,384 × 6-bit registers = 12 KB | 25 |
+| Bloom filter | *a module type* (`MBbloom--`): one bit array | The layer reaches its capacity | another layer: 2× the capacity, ½ the error | 30 |
+
+**Why:** a pointer costs 8 bytes, and every separate heap block costs a header and a cache miss. For a few small values, a packed array you scan from start to end is both **smaller and faster** than a "proper" data structure. Once it grows, scanning gets slow, so it switches.
+
+### The ideas that keep coming back
+
+1. **One thread, so no locks.** Every command is atomic for free. The rule we never break: *nothing slow runs on the loop.* That's why the AOF rewrite moved to a background thread.
+2. **Sample instead of being exact.** Active expiry, random eviction and approximated LRU all inspect a few random keys instead of everything. It's cheap, and close enough.
+3. **Memory is the real limit.** Object headers (16 bytes in Redis, 32 in our Java version), embstr's 44-byte cut-off, listpack, intset: they all exist to save bytes. (See the memory deep dive.)
+4. **Write safely: temp file, fsync, rename.** A crash leaves either the old file or the new one, never half of each.
+5. **Behave like real Redis on the wire.** Same replies, same errors (`WRONGTYPE`, `EXECABORT`), same encodings and limits, so `redis-cli`, `redis_exporter` and Grafana just work.
+
+### Code map
+
+| Package | Class | Its job |
+| --- | --- | --- |
+| `config` | `ServerOptions` | Command-line flags (`--port`, `--maxkeys`, …) and their defaults |
+| `server` | `AsyncTcpServer` | The event loop: Selector, accept, read, write, shutdown |
+| | `Connection`, `QueryBuffer` | Per-client state: unread bytes and the open transaction |
+| | `RequestHandler` | Bytes in → commands → replies out; AOF replay and save |
+| `core` | `Resp` | Encode and decode RESP |
+| | `Eval`, `CommandTable` | What each command does; arity and READ/WRITE flags; the after-write hook (WATCH + AOF) |
+| | `Glob` | Redis's `stringmatchlen`, for `KEYS` |
+| | `Store`, `RedisObject`, `TypeEncoding` | The keyspace, the per-key header, type and encoding bits |
+| | `LruClock`, `Lfu`, `EvictionPool`, `RandomKeySet` | Approximated LRU, LFU counters and random sampling |
+| | `Aof` | Append buffer, fsync policy, background + auto rewrite with a rewrite buffer |
+| | `Transaction` | The MULTI queue, watched keys and the dirty flag |
+| | `Listpack`, `Quicklist`, `RedisList` | Lists |
+| | `Intset`, `RedisSet` | Sets |
+| | `Skiplist`, `RedisSortedSet`, `ScoreRange`, `Scores` | Sorted sets |
+| | `Geohash`, `Geo` | Geohash encoding, haversine distance, 9-cell search |
+| | `Dict`, `RedisHash` | Hash table with incremental rehashing; hashes |
+| | `Sds` | A growable string buffer with greedy preallocation |
+| | `HyperLogLog` | MurmurHash64A, sparse/dense registers, Ertl estimator |
+| | `BloomFilter` | Scalable layers, double hashing, dump/load |
+| `storm` | `StormSet` | A load generator for the Grafana demo |
+
+### Where we are
+
+DiceDB's original series is finished (Lessons 1–17 and 19). Lists, sets, sorted sets, geo, hashes, string growth, HyperLogLog, LFU, `WATCH`, incremental AOF, keyspace commands and bloom filters (18, 20–30) and a benchmark against real Redis (31) are our own steps, built straight from Redis and RedisBloom. **The roadmap is complete.** See **Coming next** at the end for optional extras.
 
 ## Lesson 1: Project setup
 
@@ -1889,6 +1983,40 @@ total = 13   count=2  "5"     "hi"          end
 
 The **ziplist** stored each entry's *previous* entry's length (`prevlen`), as 1 byte if under 254, else 5 bytes. Grow one entry past 253 bytes, and the next entry's `prevlen` must grow from 1 to 5 bytes, which can push *that* entry past 253, and so on. One insert could rewrite the entire list: the **cascade update**.
 
+The cascade, step by step. Every entry starts at **250 bytes**, with its `prevlen` field taking 1 byte (because 250 < 254):
+
+```
+ziplist entry = [ prevlen ][ encoding ][ data ]
+                  1 byte if previous entry < 254 bytes, else 5 bytes
+
+BEFORE   ┌──────────┐┌──────────┐┌──────────┐┌──────────┐
+         │ A  250 B ││ B  250 B ││ C  250 B ││ D  250 B │
+         │ prev:1 B ││ prev:1 B ││ prev:1 B ││ prev:1 B │
+         └──────────┘└──────────┘└──────────┘└──────────┘
+
+INSERT a 300 B entry X at the head:
+
+step 1   ┌────┐┌──────────┐
+         │ X  ││ A  254 B │  A's prevlen must hold 300 → 1 B becomes 5 B, so A grows to 254 B
+         │300B││ prev:5 B │
+         └────┘└──────────┘
+step 2               └──▶ ┌──────────┐
+                          │ B  254 B │  A is now 254 B (≥ 254) → B's prevlen becomes 5 B
+                          └──────────┘
+step 3                         └──▶ ┌──────────┐
+                                    │ C  254 B │  …and C, and D, all the way down
+                                    └──────────┘
+
+AFTER    one insert → every entry moved and rewritten → O(n) reallocs, worst case O(n²)
+```
+
+The listpack fixes it by flipping where the length lives:
+
+```
+ziplist entry   [ prevlen ][ encoding + data ]      length of my NEIGHBOUR → neighbours are coupled
+listpack entry  [ encoding + data ][ backlen ]      length of MYSELF       → entries are independent
+```
+
 **Listpack** stores each entry's *own* length (`backlen`) instead, so changing one entry never touches its neighbours. That's the whole reason Redis 7 replaced ziplist.
 
 ### Quicklist: the best of both
@@ -1984,18 +2112,984 @@ Redis also logs **every write command** to the AOF as it happens (`appendonly ye
 | Reply `+Background append only file rewriting started` | Same text as Redis | DiceDB: `+OK` |
 
 **Q: Have we implemented geospatial queries?**
-Not yet. Redis has no separate geo type: `GEOADD` stores each place in a **sorted set**, using a 52-bit **geohash** of its latitude and longitude as the score. Nearby places get nearby scores, so `GEOSEARCH` is a few range scans on the sorted set plus a distance check. So geo comes right after sorted sets.
+Not at the time (built in Lesson 22). Redis has no separate geo type: `GEOADD` stores each place in a **sorted set**, using a 52-bit **geohash** of its latitude and longitude as the score. Nearby places get nearby scores, so `GEOSEARCH` is a few range scans on the sorted set plus a distance check. So geo comes right after sorted sets.
+
+## Lesson 20: Sets, intset, listpack and hashtable
+
+DiceDB never built sets, but Arpit's course talks about **intset** as Redis's trick for small sets of numbers. We build sets the way Redis 7.2 does: three encodings, chosen by what the set holds.
+
+Commands: `SADD` / `SREM key m [m …]` (reply: how many were really added or removed), `SISMEMBER`, `SMEMBERS`, `SCARD`, `SINTER`, `SUNION`, `SDIFF`. The key disappears when its last member is removed.
+
+### The three encodings
+
+```
+SADD ids 30 10 20        → intset     (all integers, ≤ 512 of them)
+SADD ids bob             → listpack   (has a string, ≤ 128 members, each ≤ 64 bytes)
+SADD big 1 … 600         → hashtable  (over a limit; it never goes back)
+```
+
+| Encoding | When | Lookup | Memory |
+| --- | --- | --- | --- |
+| **intset** | Every member is a canonical integer, ≤ 512 | Binary search, O(log n) | 2, 4 or 8 bytes per member |
+| **listpack** | Small, with strings | Linear scan, O(n), but n ≤ 128 | About 1 + length + 1 bytes per member |
+| **hashtable** | Anything bigger | O(1) | Dozens of bytes per member |
+
+The same idea as lists: for small sizes, a packed array scanned linearly beats a hash table, because it fits in a few cache lines and has no pointers.
+
+### The intset layout
+
+```
+[ width : 4 ][ count : 4 ][ v0 ][ v1 ] … sorted ascending, every value the same width
+```
+
+Our test pins `SADD s 5 -1 300`:
+
+```
+02 00 00 00  03 00 00 00   FF FF   05 00   2C 01
+width = 2    count = 3     -1      5       300
+```
+
+- **Sorted**, so `SISMEMBER` is a binary search and `SMEMBERS` comes back in numeric order.
+- **One width for all**, so element `i` sits at `8 + i × width`. No per-entry header like a listpack has, which makes random access possible.
+
+### The upgrade trick
+
+Add `100000` to a 2-byte intset: it doesn't fit in 16 bits, so **every** value is rewritten at 4 bytes. Two details make it cheap:
+
+1. A value that forced an upgrade is bigger than everything (if positive) or smaller than everything (if negative), so it goes **at the very end or the very start**. No search needed.
+2. Values are copied **from the back**, so the widened array can be filled in place without overwriting entries not yet moved. Ours uses a fresh array, but the order is the same.
+
+There's no downgrade: removing the big value leaves the set at the wider width.
+
+### Conversions
+
+- **intset → listpack:** a non-integer arrives, and the set is still small enough for a listpack. (`"007"` counts as a string: the same `isCanonicalLong` rule as lists and the `int` string encoding.)
+- **intset → hashtable:** more than 512 integers, or a string that's too long.
+- **listpack → hashtable:** more than 128 members, or a member over 64 bytes.
+- Never back down, the same as Redis. Shrinking a hashtable back would cost more than it saves.
+
+### Set algebra
+
+- **`SINTER`** walks the **smallest** set and checks each member against the others. A missing key is an empty set, so the result is empty.
+- **`SUNION`** collects everything, and missing keys are skipped.
+- **`SDIFF`** keeps the members of the first set found in none of the others.
+
+### Plumbing
+
+- `RedisObject` gets `TYPE_SET = 2 << 4` and the encodings `ENCODING_HT = 2` and `ENCODING_INTSET = 6`, the same numbers as Redis's `OBJ_ENCODING_*`.
+- `GET` now checks "is it a string" instead of "is it a list", so it covers every future type.
+- `Listpack` gained `removeFirst(value)` for `SREM`.
+- **AOF:** a set is rewritten as one `SADD key m1 … mn`, plus `PEXPIREAT` if it has a TTL. Replaying it picks the same encoding again.
+
+### Decisions
+
+| Decision | Why | Redis does |
+| --- | --- | --- |
+| Byte-level intset with width upgrade | The core idea, tested byte for byte | Same format |
+| Limits 512 / 128 / 64 | Redis 7.2 defaults | `set-max-intset-entries`, `set-max-listpack-entries`, `set-max-listpack-value` |
+| `HashSet<String>` for the hashtable | Java's own hash table; our own comes with hashes | `dict` with incremental rehashing |
+| `SINTER` starts from the smallest set | Fewest lookups | Same, it sorts the sets by size |
+
+## Lesson 21: Sorted sets, listpack and skiplist
+
+A sorted set maps each **member** to a **score**, and keeps the members ordered by score (ties are broken by member name). It's what powers leaderboards, priority queues, rate limiters, and, next lesson, geo search.
+
+Commands: `ZADD key [NX|XX] [CH] score member [score member …]`, `ZINCRBY`, `ZREM`, `ZSCORE`, `ZCARD`, `ZRANK` (0-based), `ZRANGE key start stop [WITHSCORES]`, `ZRANGEBYSCORE key min max [WITHSCORES]`. Scores accept `-inf` / `+inf`, and a `(` prefix in a range means "exclusive".
+
+```
+ZADD board 50 ann 80 bob 65 cat
+          ┌──────────────────────────────┐
+ by score │ ann(50) → cat(65) → bob(80)  │   ZRANGE board 0 -1   → ann cat bob
+          └──────────────────────────────┘   ZRANK board cat      → 1
+                                             ZSCORE board bob     → 80
+                                             ZRANGEBYSCORE 60 90  → cat bob
+```
+
+### Small: one listpack, member and score side by side
+
+```
+[ header ][ ann ][ 50 ][ cat ][ 65 ][ bob ][ 80 ][ FF ]
+            └─ pair ─┘   └─ pair ─┘   └─ pair ─┘
+            always kept sorted by score
+```
+
+Used while there are **≤ 128 members, each ≤ 64 bytes** (`zset-max-listpack-entries`, `zset-max-listpack-value`). Integer scores are stored as listpack integers, so `50` takes 1 byte.
+
+### Big: a skiplist **and** a hash map
+
+```
+   hash map (member → score)                     skiplist (ordered by score)
+  ┌──────────────┐
+  │ ann  →  50   │       L3  HEAD ─────────────────────────────▶ bob ─▶ nil
+  │ bob  →  80   │       L2  HEAD ──────────────▶ cat ─────────▶ bob ─▶ nil
+  │ cat  →  65   │       L1  HEAD ─▶ ann ───────▶ cat ─────────▶ bob ─▶ nil
+  └──────────────┘                    50           65             80
+  ZSCORE: O(1)                ZRANK / ZRANGE / ZADD / ZREM: O(log n)
+```
+
+Why two structures? Each answers a different question fast. "What's bob's score?" is a hash lookup. "Who is 3rd?" or "who scores 60 to 90?" needs order, and that's the skiplist. Real Redis shares the member strings between them, so the cost is mostly pointers.
+
+### How a skiplist works
+
+A skiplist is a sorted linked list with **express lanes**. Level 1 links every node. Each higher level links roughly a quarter as many, skipping ahead.
+
+```
+search for 65:
+L3  HEAD ───────────────────────────────▶ bob(80)    80 > 65 → don't move, drop down ↓
+L2  HEAD ──────────────────▶ cat(65)                 65 found ✓
+L1  HEAD ─▶ ann(50) ─▶ cat(65) ─▶ bob(80)
+```
+
+**Insert:** search for the spot, remembering the last node visited on each level (the `update[]` array). Then pick a **random height**: start at 1, and add a level with probability ¼, up to 32. Splice the node into each level it reaches.
+
+```
+P(height ≥ 2) = 1/4    P(height ≥ 3) = 1/16    P(height ≥ 4) = 1/64 …
+→ expected levels ≈ log₄(n): 1,000,000 members ≈ 10 levels
+```
+
+No rotations or rebalancing like a red-black tree: the coin flips keep it balanced *on average*. Our test inserts 100,000 members and checks the height stays ≤ 14.
+
+### Rank for free: spans
+
+Every link also stores its **span**: how many level-1 nodes it jumps over. Add the spans along the search path and you have the rank, without counting node by node.
+
+```
+                span=3
+L2  HEAD ─────────────────────▶ cat
+L1  HEAD ─▶ abe ─▶ ann ─▶ cat
+    span:  1      1      1
+
+ZRANK cat = (sum of spans on the path) − 1 = 3 − 1 = 2
+```
+
+`ZRANGE 500000 500010` works the same way in reverse: walk down using spans to land on rank 500,000 in O(log n), then follow level 1 for 11 nodes.
+
+### Why a skiplist and not a balanced tree?
+
+Antirez's own reasons:
+
+1. **Simpler:** about 200 lines, no rotations, easy to debug.
+2. **Range-friendly:** find the start, then just walk level 1 forward. `backward` pointers make reverse ranges just as easy.
+3. **Rank is cheap:** spans give O(log n) `ZRANK`. In a tree you'd need subtree sizes kept updated through every rotation.
+4. **Tunable:** p = ¼ gives about 1.33 pointers per node on average, fewer than a tree's 2.
+
+### Measured
+
+```
+ZADD 1,000,000 members (redis-cli --pipe) → encoding: skiplist
+ZRANK big player-777777                    → 777777
+10,000 ZRANK calls over the network        → 33 µs each, round trip included
+```
+
+### Gotchas
+
+- **Ties:** equal scores are ordered by member name (byte compare), so `ZRANGE` is always deterministic.
+- **Score format:** `50` prints as `50`, not `50.0`, and infinities print as `inf` / `-inf`, like Redis. `nan` is rejected.
+- **`ZADD` replies** with how many were *added*. With `CH`, it counts changed scores too.
+- **AOF:** rewritten as one `ZADD key s1 m1 s2 m2 …`.
+
+### Decisions
+
+| Decision | Why | Redis does |
+| --- | --- | --- |
+| Listpack while ≤ 128 members, each ≤ 64 bytes | Packed and cache-friendly while small | Same defaults |
+| Skiplist + hash map when big | O(log n) order queries and O(1) score lookups | Same (`zskiplist` + `dict`) |
+| p = ¼, max level 32, spans on every link | Exactly Redis's skiplist | Same |
+| Listpack changes rebuild the array | Simple; n ≤ 128 so it's cheap | Inserts in place with `memmove` |
+| Injectable `Random` for levels | Deterministic tests | Uses `random()` |
+
+## Lesson 22: Geospatial, a geohash in a sorted set
+
+Redis has **no geo type**. `GEOADD` turns a longitude and latitude into one 52-bit number, the **geohash**, and stores it as the member's score in an ordinary **sorted set**. Everything else is sorted-set range queries plus a little math.
+
+Commands: `GEOADD key [NX|XX] [CH] lon lat member …`, `GEOPOS`, `GEODIST key a b [m|km|ft|mi]`, `GEOHASH`, `GEOSEARCH key FROMMEMBER m | FROMLONLAT lon lat  BYRADIUS r unit | BYBOX w h unit  [ASC|DESC] [COUNT n [ANY]] [WITHDIST] [WITHHASH] [WITHCOORD]`.
+
+```
+GEOADD Sicily 13.361389 38.115556 Palermo
+                 │          │
+                 └── 52-bit geohash ──▶ ZADD Sicily 3479099956230698 Palermo
+                                        (it's just a sorted set: ZRANGE, ZREM, ZCARD all work)
+```
+
+### Step 1: turn each coordinate into 26 bits by halving
+
+Each bit answers "is it in the left half or the right half?" of the range that's left.
+
+```
+longitude 13.36, range [-180, 180]
+  [-180 ────────── 0 ────────── 180]   13.36 ≥ 0      → 1   new range [0, 180]
+             [0 ──── 90 ──── 180]      13.36 < 90     → 0   new range [0, 90]
+              [0 ── 45 ── 90]          13.36 < 45     → 0   new range [0, 45]
+               [0 22.5 45]             13.36 < 22.5   → 0   …
+   … 26 times → 26 bits, each halving the range
+```
+
+Latitude works the same way over **[-85.05112878, 85.05112878]**: the Web-Mercator limit, the same as map tiles, which is why `GEOADD … 10 86` is rejected.
+
+### Step 2: interleave the bits
+
+```
+Palermo   lon 13.36 bits:  1   0   0   0   1 …
+          lat 38.12 bits:    1   0   1   1   1 …
+                            ↓↓  ↓↓  ↓↓  ↓↓  ↓↓
+geohash:                   1 1 0 0 0 1 0 1 1 1 …   lon, lat, lon, lat … = 52 bits
+                           = 3479099956230698 in decimal (check: its top 10 bits are exactly these)
+```
+
+Why interleave? Every **pair** of bits splits the current box into 4 quadrants, so a hash's **prefix** names a box, and longer prefixes name smaller boxes inside it:
+
+```
+step 1 (2 bits)         step 2 (4 bits)
+┌─────┬─────┐           ┌──┬──┬──┬──┐
+│ 01  │ 11  │           │  │  │  │  │
+├─────┼─────┤    →      ├──┼──┼──┼──┤      the curve visits cells in a Z pattern,
+│ 00  │ 10  │           │  │  │ ◀── 1101 lives inside box 11
+└─────┴─────┘           └──┴──┴──┴──┘      so nearby places ≈ nearby numbers
+```
+
+**Nearby on the map ⇒ nearby scores ⇒ one `ZRANGEBYSCORE` finds a whole box.** That's the trick that turns a 2-D search into 1-D range scans.
+
+### How precise is 52 bits?
+
+```
+step 26 cell ≈ 0.6 m wide × 0.3 m tall at the equator
+GEOADD 13.361389 38.115556 → GEOPOS 13.361389338970184 38.115556395496299
+                                         ▲ the centre of the tiny cell, not your exact input
+```
+
+That's why `GEOPOS` doesn't echo your input exactly. Redis has the same "error", and ours matches it to 17 digits.
+
+### Step 3: search = 9 boxes, then a distance check
+
+A circle near a cell's edge spills into its neighbours, so one box isn't enough:
+
+```
+GEOSEARCH … FROMLONLAT 15 37 BYRADIUS 200 km
+
+  ┌────────┬────────┬────────┐
+  │  NW    │   N    │  NE    │   1. pick a step so one cell ≥ the radius
+  ├────────┼────────┼────────┤      (bigger radius → fewer bits → bigger cells)
+  │   W    │  ⊙──── │───E    │   2. take the centre cell + its 8 neighbours
+  │        │ centre │        │   3. each cell = one score range
+  ├────────┼────────┼────────┤      [hash << (52−2·step), (hash+1) << (52−2·step))
+  │  SW    │   S    │  SE    │   4. ZRANGEBYSCORE each range
+  └────────┴────────┴────────┘   5. keep only points whose real distance ≤ radius
+```
+
+Step 5 matters: the 9 squares cover the circle *and* its corners, so candidates are filtered by **haversine distance**. If the 3 × 3 block still doesn't cover the circle's bounding box (it happens near cell edges and high latitudes), the step drops by one, making the cells 2× bigger.
+
+**Haversine:** the great-circle distance on a sphere, with Earth's radius taken as 6,372,797.560856 m (the same constant Redis uses, so `GEODIST` matches it to the last printed digit).
+
+### Verified against Redis's own documentation
+
+```
+ZSCORE  Sicily Palermo                         → 3479099956230698   ✓ same as Redis docs
+GEODIST Sicily Palermo Catania                 → 166274.1516        ✓
+GEOHASH Sicily Palermo Catania                 → sqc8b49rny0 sqdtr74hyu0 ✓
+GEOSEARCH Sicily FROMLONLAT 15 37 BYRADIUS 200 km ASC WITHDIST
+                                               → Catania 56.4413, Palermo 190.4424 ✓
+```
+
+Plus a test that drops 2,000 random points around Dubai and checks `GEOSEARCH` finds **exactly** the ones a brute-force distance check finds, with nothing missed at cell edges.
+
+### `GEOHASH` vs the score
+
+`GEOHASH` returns the 11-character string used by geohash.org (base32, 5 bits per character). It re-encodes with latitude over **[-90, 90]**, the standard geohash range, instead of the Mercator range, so the string works in other tools. The 11th character is always `0` because 52 bits fill only 10.4 characters.
+
+### Gotchas
+
+- **Order is longitude, latitude**, not lat/lon. That's the classic bug.
+- Without `ASC` / `DESC`, results come in "found" order. `COUNT` without `ANY` sorts ascending first, then cuts.
+- `GEOPOS` prints 17 significant digits. Redis uses C's `long double` and prints more (`13.36138933897018433`), and the first 17 match.
+- No `TYPE` command yet, but `OBJECT ENCODING` shows `listpack` / `skiplist`, because it really is a sorted set.
+
+### Decisions
+
+| Decision | Why | Redis does |
+| --- | --- | --- |
+| Store the geohash as the sorted set score | Reuses everything from Lesson 21; ranges become box queries | Same |
+| 26 bits per axis, Mercator latitude limits | Fits exactly in a double's 53-bit mantissa, so the score is exact | Same |
+| 9 cells + haversine filter, step from radius | Covers edge cases with only 9 range scans | Same algorithm (`geohashGetAreasByRadius`) |
+| Neighbours found by stepping one cell width | Easier to follow than Redis's bit-twiddling `move_x` / `move_y` | Bit operations on the hash |
+| Cell centre computed as (min + max) / 2 | Matches Redis's floating-point rounding digit for digit | Same formula |
+
+## Lesson 23: Hashes, and our own dict with incremental rehashing
+
+A hash is a small map stored under one key: `user:1 → {name: ann, age: 30}`.
+
+Commands: `HSET key f v [f v …]` (reply: new fields), `HGET`, `HDEL`, `HEXISTS`, `HLEN`, `HGETALL`, `HKEYS`, `HVALS`, `HINCRBY`.
+
+### Small: listpack, field and value side by side
+
+```
+HSET user:1 name ann age 30
+[hdr][ name ][ ann ][ age ][ 30 ][FF]
+      └── pair ───┘ └─ pair ──┘      insertion order kept; HGET scans the pairs
+```
+
+Used while there are **≤ 128 fields, and every field and value ≤ 64 bytes** (`hash-max-listpack-entries`, `hash-max-listpack-value`). Past either limit it becomes a hashtable, and it never converts back.
+
+### Big: a hash table, and why we wrote our own
+
+Java's `HashMap` resizes **all at once**: one `put` can copy millions of entries while every client waits. Redis's `dict` never does that. So we built `Dict<K, V>` the Redis way.
+
+```
+index = mix(hash(field)) & (size − 1)        size is a power of 2, so & replaces %
+
+table (size 8)
+ 0 │ ─
+ 1 │ ─▶ [age → 30]
+ 2 │ ─
+ 3 │ ─▶ [name → ann] ─▶ [city → dxb]       collision → chain in the same bucket
+ …
+```
+
+### Incremental rehashing, step by step
+
+When the table is full (entries ≥ buckets, load factor 1), Redis doesn't copy. It opens a **second table** twice the size and moves **one bucket per operation**:
+
+```
+① full: 4 entries in 4 buckets           ② next insert starts a rehash
+
+ht[0] (4)        ht[1] —                  ht[0] (4)        ht[1] (8)
+ 0 │ a            (none)                   0 │ a  ◀ rehashidx = 0
+ 1 │ b                                     1 │ b
+ 2 │ c                                     2 │ c
+ 3 │ d                                     3 │ d             4 │ e  ◀ new keys go to ht[1]
+
+③ every get / put / remove moves one bucket   ④ ht[0] empty → swap
+
+ht[0] (4)        ht[1] (8)                ht[0] (8)        ht[1] —
+ 0 │ (moved)      0 │ a                    0 │ a            rehashidx = −1
+ 1 │ (moved)      4 │ e                    4 │ e            (not rehashing)
+ 2 │ c ◀ rehashidx = 2                     5 │ b
+ 3 │ d            5 │ b                    …
+```
+
+While rehashing:
+
+| Operation | Where it looks |
+| --- | --- |
+| `get` / `remove` | `ht[0]` first, then `ht[1]` |
+| `put` (new key) | always `ht[1]`, so `ht[0]` only shrinks |
+| every operation | also calls `rehashStep()`: move one bucket (skipping at most 10 empty ones) |
+
+So a resize of 10 million entries is paid in tiny pieces across 10 million commands, never as one pause. It's the same rule as the background AOF rewrite: **nothing slow on the loop**.
+
+**Shrinking:** when fewer than 10% of buckets are used, the table rehashes down the same way. It shrinks in stages (1024 → 128 → …), because a shrink can't start while another rehash is running. Real Redis also rehashes for 1 ms at a time from its background cron. We only step on operations.
+
+### Why mix the hash?
+
+`index = hash & (size − 1)` uses only the **low bits** of the hash. Java's `String.hashCode()` has weak low bits for similar keys (`f1`, `f2`, `f3` …), so we stir it with a MurmurHash-style finalizer first. Redis uses SipHash, which also protects against attackers crafting colliding keys.
+
+### Measured
+
+```
+HSET user:1 name ann age 30            → listpack
+500,000 fields via redis-cli --pipe    → hashtable, HGET big f424242 → v424242
+DictTest: 50,000 random put/get/remove ops match java.util.HashMap exactly,
+          including in the middle of rehashes
+```
+
+### The bug the tests caught
+
+The first version of `convertToDict()` set `dict = new Dict<>()` and *then* read the old entries via `entries()`. But `entries()` checks `dict != null` first, so it read the new, empty dict, and every field from the listpack was silently lost on conversion. The 129-field test caught it (`HLEN` returned 1). The fix: read the entries before switching. Sets and sorted sets were checked for the same mistake, and both were fine.
+
+### Decisions
+
+| Decision | Why | Redis does |
+| --- | --- | --- |
+| Listpack while ≤ 128 fields, values ≤ 64 bytes | Packed and cache-friendly while small | Same defaults |
+| Our own `Dict` with two tables + `rehashidx` | `HashMap` resizes all at once; we must never block the loop | Same design (`dict.c`) |
+| Grow at load factor 1, shrink below 10% | Redis 7 thresholds | Same, plus a forced grow at load factor 5 if a fork is running |
+| One bucket per operation, up to 10 empty skips | Bounded work per command | Same, plus 1 ms rehash slices in `serverCron` |
+| Murmur finalizer on `hashCode()` | Spreads the low bits | SipHash-1-2 with a random seed |
+
+## Lesson 24: How strings grow (SDS)
+
+Lesson 13 covered **which** encoding a string gets (`int`, `embstr` ≤ 44 bytes, `raw`). This lesson covers how a `raw` string **grows**, through `APPEND`.
+
+Commands: `APPEND key value` (reply: new length), `STRLEN`, `GETRANGE key start end`, and `DEBUG SDSLEN key` to look inside.
+
+### SDS: Simple Dynamic String
+
+C strings don't know their own length (`strlen` walks to the `\0`), and they can't grow without a copy. Redis wraps every string in an **SDS**: a small header in front of the bytes.
+
+```
+          header (sdshdr8, 3 bytes)
+        ┌─────┬───────┬───────┐
+        │ len │ alloc │ flags │ h e l l o   w o r l d \0 · · · · · · · · · · ·
+        └─────┴───────┴───────┘ └──────── len = 11 ────────┘└──── spare: 11 ────┘
+                                 └────────────── alloc = 22 ──────────────────┘
+```
+
+- `len` makes length checks O(1), and makes strings **binary safe**: a `\0` inside is fine.
+- `alloc − len` is **spare room**. An append that fits costs no copy.
+- The header itself grows with the string: `sdshdr8` (3 bytes) while alloc < 256, `sdshdr16` (5) under 64 KB, then `sdshdr32` (9). Small strings don't pay for big headers.
+
+### The growth rule (greedy preallocation)
+
+When an append doesn't fit, Redis allocates **more than it needs**:
+
+```
+needed = len + added
+if needed < 1 MB:  alloc = needed × 2          (double)
+else:              alloc = needed + 1 MB       (step by 1 MB)
+```
+
+Watch it live (`SET log start`, then append 8 bytes three times):
+
+```
+APPEND #1  len 13  avail 13   ← grew: needed 13 → alloc 26
+APPEND #2  len 21  avail  5   ← fit in the spare room, no copy
+APPEND #3  len 29  avail 29   ← grew again: needed 29 → alloc 58
+```
+
+Why double? 100,000 one-byte appends cause only **16** copies (2, 6, 14, 30 … 131,070 bytes) instead of 100,000. That's amortised O(1) per append, the same trick as Java's `ArrayList` and Go's slices. Past 1 MB, doubling would waste too much, so it steps by 1 MB instead.
+
+### embstr → raw on the first append
+
+```
+SET greeting hello          → embstr   (object header + SDS in one allocation, exact size)
+APPEND greeting " world"    → raw      (a separate SDS that can grow: len 11, avail 11)
+```
+
+An `embstr` lives in the same memory block as its object header, so it can't grow in place. Redis treats embstr as **read-only**: any modification first copies it to a `raw` SDS, and then the growth rule applies.
+
+### How we built it
+
+`Sds` is a `byte[] buffer` plus an `int length`: `buffer.length` is `alloc`, and the difference is the spare room. `RedisObject` can now hold an `Sds` as a string value (encoding `raw`), and `APPEND` mutates it **in place**, just like Redis. `GET` reads it back as a `String`.
+
+Also fixed along the way: `INCR` used to require the `int` encoding, so `SET n 1; APPEND n 2; INCR n` failed. Redis parses the text instead, so `INCR` now does too, and gives `13`.
+
+### Decisions
+
+| Decision | Why | Redis does |
+| --- | --- | --- |
+| Double below 1 MB, +1 MB above | Amortised O(1) appends, bounded waste | Same (`SDS_MAX_PREALLOC`) |
+| First `APPEND` copies embstr → raw | embstr can't grow in place | Same |
+| Header type from alloc size | Shows the 3 / 5 / 9-byte headers | Same idea; jemalloc may round alloc up further |
+| `DEBUG SDSLEN` shows len, avail and header | Lets you watch growth live | Same command, more fields |
+| 512 MB limit on `APPEND` | Redis's `proto-max-bulk-len` default | Same error text |
+
+## Lesson 25: HyperLogLog, counting millions of uniques in 12 KB
+
+**Cardinality** means "how many *distinct* things?": unique visitors, unique search terms, unique IPs. A set gives the exact answer, but a set of 10 million user IDs costs hundreds of MB. A **HyperLogLog** answers within **~0.81%** using at most **12 KB**, whether you add a thousand items or a billion.
+
+Commands: `PFADD key elem …` (1 if the estimate may have changed), `PFCOUNT key [key …]` (several keys = the size of their union), `PFMERGE dest src …`, and `PFDEBUG ENCODING key`. (PF is for Philippe Flajolet, who invented it.)
+
+### The intuition: coin flips
+
+```
+Someone says "my longest run of heads in a row was 10."
+How many times did they flip?  Probably around 2¹⁰ ≈ 1,000.
+
+Hash each element to random-looking bits. Count the zeros before the first 1:
+  …1000   → 3 zeros, the first 1 at position 4   (happens 1 time in 16)
+  …0001   → 0 zeros, the first 1 at position 1   (happens 1 time in 2)
+The longest run seen across all elements ≈ log₂(number of distinct elements).
+The same element always hashes the same, so duplicates never change anything.
+```
+
+One run-length is a noisy guess, so HLL keeps **16,384 separate guesses** (registers) and averages them.
+
+### Where each element goes
+
+```
+MurmurHash64A(element) → 64 bits
+┌──────────────── 50 bits ────────────────┬──── 14 bits ────┐
+│  count trailing zeros here, + 1          │ register index  │
+└──────────────────────────────────────────┴─────────────────┘
+                     │                              │
+                     ▼                              ▼
+          run = 1 … 51                   which of 16,384 registers
+          registers[index] = max(registers[index], run)
+
+real examples (computed with our MurmurHash64A, the same as Redis):
+  "a"   → register 12711, run 2
+  "ann" → register 10757, run 1
+  "bob" → register 11962, run 4
+```
+
+Each register only remembers the **longest run it has seen**, which fits in **6 bits** (0 to 63, max 51). 16,384 × 6 bits = 98,304 bits = **12,288 bytes**.
+
+### Turning registers into a count
+
+Redis 5+ uses **Otmar Ertl's improved estimator**: build a histogram of register values, then combine it with two correction series (`σ` for empty registers, `τ` for saturated ones) and the constant `α∞ = 0.7213`:
+
+```
+histogram:  value 0 ████████████████  (registers never hit)
+            value 1 ████████
+            value 2 ████
+            value 3 ██
+            …
+estimate ≈ α∞ · m² / (m·τ(…) + Σ histogram[j] / 2ʲ + m·σ(histogram[0]/m))
+```
+
+It's accurate across the whole range, from 1 to billions, without the old "small range correction" switch. Standard error: 1.04 / √16384 ≈ **0.81%**.
+
+### Two encodings: sparse first, dense later
+
+A new HLL has 16,384 zero registers, and storing 12 KB of zeros would be silly. So it starts **sparse**: run-length encoded with three opcodes.
+
+```
+ZERO   00xxxxxx            1 byte   "1–64 zero registers"
+XZERO  01xxxxxx yyyyyyyy   2 bytes  "1–16,384 zero registers"
+VAL    1vvvvvxx            1 byte   "1–4 registers, each = value 1–32"
+
+empty HLL:   XZERO(16384)                                   = 2 bytes
+after "a":   71 A6 │ 84 │ 4E 57                              = 5 bytes (real Redis 8.6 bytes)
+             XZERO(12711) VAL(2, ×1) XZERO(3672)            12711 + 1 + 3672 = 16384 ✓
+```
+
+It turns **dense** (the flat 6-bit array) when the sparse form passes **3,000 bytes**, or when a register needs a value above 32 (VAL can't hold it). It never goes back.
+
+```
+dense: 6-bit registers packed across byte boundaries
+byte:     [ 0 ][ 1 ][ 2 ] …
+bits:     r0:6 r1:2|r1:4 r2:4|r2:2 r3:6 …   register i lives at bit i × 6
+```
+
+### It's just a string
+
+Like Redis, an HLL is stored as an ordinary **string value** with a 16-byte header:
+
+```
+┌ "HYLL" ┬ enc ┬ 3 unused ┬── cached count (8 bytes, LE) ──┐┌─ registers (sparse ops or 12,288 dense bytes) ─┐
+   4 B     1 B     3 B       top bit set = "cache invalid"
+```
+
+So `GET`, `STRLEN` and the AOF all just work, and `OBJECT ENCODING` says `raw`. `PFCOUNT` stores its answer in the header, so asking twice is free until the next `PFADD` changes a register. A plain string that isn't a valid HLL gets `WRONGTYPE Key is not a valid HyperLogLog string value.`
+
+### Verified byte for byte against real Redis 8.6
+
+The same elements went into `redis-server` and myredis side by side:
+
+| Elements added | Real Redis PFCOUNT | Ours | Encoding | Raw bytes identical? |
+| --- | --- | --- | --- | --- |
+| 1 | 1 | 1 | sparse, 21 B | ✅ |
+| 100 | 99 | 99 | sparse, 287 B | ✅ |
+| 1,000 | 1,003 | 1,003 | sparse, 1,900 B | ✅ |
+| 5,000 | 4,970 | 4,970 | dense, 12,304 B | ✅ |
+| 100,000 | 100,165 | 100,165 | dense | ✅ |
+| 1,000,000 | 1,003,993 | 1,003,993 | dense | ✅ |
+
+`PFMERGE` and multi-key `PFCOUNT` matched too. Identical bytes mean the same hash function (MurmurHash64A, seed `0xadc83b19`), the same register layout, the same sparse opcodes, the same promotion point and the same estimator.
+
+### How we built it
+
+- `HyperLogLog` works on `byte[]`. `add` decodes to a 16,384-entry register array, updates it, then **re-encodes** (sparse or dense).
+- Redis's `hllSparseSet` edits the sparse bytes in place, splitting and merging opcodes. Re-encoding from scratch is simpler to read and produces identical bytes, as the comparison shows.
+- The value is stored as an `Sds` (Lesson 24), the raw string type.
+
+### Decisions
+
+| Decision | Why | Redis does |
+| --- | --- | --- |
+| p = 14 (16,384 registers × 6 bits) | 12 KB, 0.81% error | Same |
+| MurmurHash64A, seed `0xadc83b19` | Needed for byte-identical HLLs | Same |
+| Ertl estimator | Accurate from 1 to billions with one formula | Same (since Redis 5) |
+| Sparse until 3,000 bytes or a value > 32 | Small HLLs stay tiny | Same (`hll-sparse-max-bytes`) |
+| Decode → update → re-encode | Easy to follow, same bytes | Edits sparse opcodes in place |
+| Stored as a raw string with the `HYLL` header | `GET` / AOF work unchanged | Same |
+
+**Q: What is the roadmap, and where does WATCH come in?**
+The roadmap is just our own to-do list once DiceDB's series ran out: Redis features worth building, in a sensible order. `WATCH` belongs to transactions (Lesson 17). `MULTI`/`EXEC` run commands back to back, but they can't say "only run this if nobody changed my key since I read it". `WATCH key` adds that: if a watched key changes before `EXEC`, the whole transaction is cancelled and `EXEC` returns nil. That's **optimistic locking**: no lock is taken, you just retry if you lost the race.
+
+```
+client A: WATCH balance → GET balance (100) → MULTI → SET balance 90 → EXEC
+client B:                         SET balance 50  ↑ (sneaks in here)
+                                                   └─ A's EXEC returns nil: retry
+```
+
+**Q: Does Redis support LFU too?**
+Yes, since Redis 4.0: `allkeys-lfu` and `volatile-lfu` evict the **least frequently** used keys instead of the least recently used ones. It reuses the same 24-bit field as LRU, split in two:
+
+```
+24-bit lru field
+┌────────── 16 bits ──────────┬──── 8 bits ────┐
+│ last decrement time (minutes)│ log counter    │
+└──────────────────────────────┴────────────────┘
+```
+
+The 8-bit counter is **logarithmic** (a Morris counter): each access bumps it only with probability `1 / ((counter − 5) × lfu-log-factor + 1)`, so 255 means roughly a million hits. New keys start at 5, so they aren't evicted instantly, and the counter **decays** by 1 per idle minute (`lfu-decay-time`) so yesterday's hot key can cool down. `OBJECT FREQ key` shows it. Not built in myredis yet.
+
+## Lesson 26: LFU, evicting the least *frequently* used
+
+LRU has one blind spot: a key read once, just now, looks hotter than a key read 10,000 times five minutes ago. A single scan over old data can flush the real hot keys. **LFU** (Redis 4.0+, `allkeys-lfu`) ranks keys by **how often** they're used instead.
+
+```
+LRU asks: "when was it last used?"   scan touches cold key → cold key looks hot  ✗
+LFU asks: "how often is it used?"    scan touches cold key → counter 5 → 6       ✓
+```
+
+### No extra memory: the same 24 bits, split in two
+
+```
+LRU:  ┌──────────── 24-bit clock (seconds) ─────────────┐
+LFU:  ┌──── 16 bits: last decay time (minutes) ────┬── 8 bits: counter ──┐
+```
+
+Our `RedisObject.lastAccessedStamp` already holds 24 bits, so LFU just reads it differently. That's why switching policy at runtime takes a while to settle: old LRU stamps get read as LFU counters (Redis warns about this in its `OBJECT FREQ` error).
+
+### An 8-bit counter that counts to a million (Morris counter)
+
+A plain 8-bit counter would max out at 255 hits. Redis makes each step up **harder than the last**:
+
+```
+on every access:
+  p = 1 / ((counter − 5) × lfu-log-factor + 1)       lfu-log-factor = 10
+  with probability p: counter++
+
+counter:   5 ─► 6 ─► … ─► 10 ─────► 18 ─────────► 142 ──────────► 255
+hits:      0          ~100     ~1,000       ~100,000         ~1,000,000
+```
+
+It stores roughly log(hits), which is all eviction needs: "hot", "warm" or "cold".
+
+### Two more rules
+
+- **New keys start at 5**, not 0. Otherwise every brand-new key would be the first evicted, before it had a chance to be read.
+- **Decay:** on each access (and when sampling for eviction), the counter drops by 1 for every idle minute since the stored time (`lfu-decay-time = 1`). Yesterday's hot key cools down to 0.
+
+```
+counter 20, untouched for 3 minutes → read as 17
+counter 20, untouched for 1 hour    → read as 0
+```
+
+### Eviction reuses the LRU pool
+
+The sampling and the 16-slot pool from Lesson 15 stay the same. Only the score changes. Redis turns the counter into an "idle-like" number so the pool's "evict the biggest" logic still works:
+
+```
+LRU score = idle seconds          (bigger = evict first)
+LFU score = 255 − counter         (bigger = evict first)
+```
+
+We split `EvictionPool.offer` into `offerScore(key, score)` so both policies share one pool.
+
+### Commands
+
+- `CONFIG SET maxmemory-policy allkeys-lfu` (also `allkeys-lru`, `allkeys-random`) and `CONFIG GET maxmemory-policy`.
+- `OBJECT FREQ key` shows the counter. It errors unless an LFU policy is on, and `OBJECT IDLETIME` errors the other way round, with Redis's exact messages.
+
+### Side by side with real Redis 8.6
+
+`SET` a key, `GET` it N times, then `OBJECT FREQ` on both servers:
+
+| GETs | Real Redis | myredis |
+| --- | --- | --- |
+| 0 | 5 | 5 |
+| 10 | 6 | 7 |
+| 100 | 10 | 10 |
+| 1,000 | 19 | 18 |
+| 10,000 | 59 | 47 |
+| 100,000 | 149 | 158 |
+| 1,000,000 | 255 | 255 |
+
+The numbers wobble because each step is a coin flip. Both sides follow the same curve and both hit 255 at a million.
+
+### Decisions
+
+| Decision | Why | Redis does |
+| --- | --- | --- |
+| Reuse the 24-bit stamp: 16-bit minutes + 8-bit counter | No extra memory per key | Same (`robj->lru`) |
+| Morris counter, log factor 10, start at 5 | 8 bits cover a million hits; new keys survive | Same defaults |
+| Decay 1 per idle minute, applied lazily | No background work | Same (`lfu-decay-time 1`) |
+| Pool score = 255 − counter | One pool for LRU and LFU | Same |
+| Overwriting a key keeps its counter | A `SET` shouldn't reset popularity | Same (`dbSetValue` keeps `lru`) |
+
+## Lesson 27: WATCH, optimistic locking
+
+`MULTI`/`EXEC` (Lesson 17) runs commands back to back, but it can't say "only if nobody changed my key since I read it". Classic bug: two clients both read `balance = 100`, both write `balance − 10`, and one withdrawal disappears. `WATCH` fixes it without taking any locks:
+
+```
+client A: WATCH balance → GET (100) → MULTI → SET balance 90 → EXEC → (nil): retry!
+client B:                    SET balance 50 ↑
+                                            └─ marks A "dirty"
+```
+
+**Optimistic** means: assume nobody interferes, and detect it if they did. No client ever waits for another; the loser just retries. It's the same idea as compare-and-swap, or a version column in SQL.
+
+### How it works
+
+```
+Store.watchers:  "balance" → {A, C}        (key → clients watching it)
+                 "lock"    → {B}
+
+any successful write to "balance"  ──► A.dirty = true, C.dirty = true
+EXEC:  dirty? ──yes──► reply *-1 (nil array), run nothing
+              └─no───► run the queue
+```
+
+- **Where do "writes" come from?** The command table now tags every command `READ` or `WRITE`, like Redis's `CMD_WRITE` flag. After a `WRITE` command succeeds (its reply isn't an error), `Eval` calls `store.signalModified(key)`. That's Redis's `signalModifiedKey()`.
+- **A failed write doesn't count.** `LPUSH` on a string returns `WRONGTYPE`, nothing changed, so watchers stay clean.
+- **Deletion counts, whatever the cause.** Expiry and eviction go through `Store.remove()`, which signals too.
+- **A key that expires *between* WATCH and EXEC counts as changed**, even if nobody touched it and it hasn't been deleted yet. We remember which keys were alive at `WATCH` time and check them at `EXEC` (Redis 7 does the same).
+- **Cleanup:** `EXEC`, `DISCARD`, `UNWATCH` and disconnecting all drop a client's watches, so the map never leaks.
+- `WATCH` inside `MULTI` → `ERR WATCH inside MULTI is not allowed`, and the transaction carries on.
+
+### Side by side with real Redis 8.6
+
+The same two-client script went to both servers. All 19 replies were identical, including `*-1` for the cancelled `EXEC` and `*1 :51` for the one that went through.
+
+| Decision | Why | Redis does |
+| --- | --- | --- |
+| Key → set of watching clients; mark dirty on write | O(1) per write, no polling | Same (`watched_keys` dict, `CLIENT_DIRTY_CAS`) |
+| Signal after any successful `WRITE` command | One hook covers all 40+ write commands | Signals per command, only when something actually changed (`SADD` of an existing member doesn't) |
+| Expired-since-WATCH counts as changed | A vanished key *is* a change | Same since 7.0 |
+
+## Lesson 28: Incremental AOF, every write on disk before its reply
+
+Until now the AOF was only written by a rewrite (`BGREWRITEAOF`) or at shutdown. A `kill -9`, an OOM kill or a power cut lost **everything since the last save**. Now every write is logged as it happens, like Redis's `appendonly yes`.
+
+```
+client ── SET k v ──► Eval ──► Store
+                        │
+                        └─► forAof(cmd) ──► aof buffer (in memory)
+                                               │  end of this batch, BEFORE the reply is sent
+                                               ▼
+                                          write()  → the kernel has it  (survives a process crash)
+                                               │  once a second, on a background thread
+                                               ▼
+                                          fsync()  → the disk has it    (survives a power cut)
+```
+
+### appendfsync: how much can you lose?
+
+| Policy | fsync when | A process crash loses | A power cut loses | Speed |
+| --- | --- | --- | --- | --- |
+| `always` | Before every reply | nothing | nothing | slowest |
+| `everysec` (default) | Once a second, background thread | nothing | ≤ ~1 second | fast |
+| `no` | When the OS decides | nothing | up to ~30 s | fastest |
+
+`CONFIG SET appendfsync always|everysec|no` switches it live. The key insight is that `write()` and `fsync()` are different promises. After `write()` the bytes are in the kernel's page cache, so the process can die and they still reach the disk. Only `fsync()` survives the machine dying.
+
+**Proof:** 20,000 `INCR`s plus a list plus a hash, then `kill -9` (no shutdown hook, no save), then a restart. All 20,000 came back.
+
+### What gets logged
+
+- **Only writes that succeeded.** `GET` is never logged, and neither is `LPUSH` that got `WRONGTYPE`.
+- **Relative times become absolute.** `SET k v EX 10` is logged as `SET k v PXAT <ms>` and `EXPIRE k 10` as `PEXPIREAT k <ms>`. Otherwise replaying tomorrow would restart every countdown (the Lesson 12 bug, at the command level).
+- **Expiry and eviction are logged as `DEL`.** The store calls a listener when it removes a key on its own.
+- **Transactions are wrapped in `MULTI` … `EXEC`**, so a crash can't replay half of one.
+- **Replay doesn't re-log.** `Eval.setLoading(true)` while loading.
+
+### A crash mid-write: the torn tail
+
+```
+…*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n*3\r\n$3\r\nSET\r\n$1\r\nx\r\n$5\r\nhal   ← power died here
+                                       ▲ last complete command
+```
+
+On load we stop at the last complete command and **truncate the file there**. Otherwise the next append would land after garbage and corrupt the whole file. A `MULTI` without its `EXEC` is cut off the same way: all or nothing. Redis does this too (`aof-load-truncated yes`).
+
+### Rewrites while writes keep coming
+
+The file only grows (`INCR` ×1M = 1M lines for one number), so it still needs compacting. But a background rewrite takes time, and writes made *during* it must not be lost:
+
+```
+t0  BGREWRITEAOF: snapshot the store (loop thread)  ──► writer thread writes temp file
+t1  SET a 1  ──► appended to the OLD file  +  copied into the rewrite buffer
+t2  SET b 2  ──► same
+t3  writer done ──► loop thread: append the rewrite buffer to temp, fsync, rename over the old file
+```
+
+That's exactly Redis's pre-7.0 "AOF rewrite buffer". **Auto-rewrite** kicks in when the file is ≥ 64 MB and has doubled since the last rewrite (`auto-aof-rewrite-min-size`, `auto-aof-rewrite-percentage 100`).
+
+| Decision | Why | Redis does |
+| --- | --- | --- |
+| Flush the buffer at the end of each read batch, before replying | A client never sees OK for an unlogged write | Same (`flushAppendOnlyFile` in `beforeSleep`) |
+| fsync on a background thread, ≤ 1/s | fsync can take tens of ms; the loop must not stall | Same (bio thread) |
+| Log the effect (`PXAT`, `PEXPIREAT`, `DEL`), not the request | Replay must be deterministic | Same (`propagate` rewrites argv) |
+| Truncate a torn tail / unfinished MULTI on load | Appending after garbage corrupts the file | Same (`aof-load-truncated`) |
+| One file plus a rewrite buffer | Simple and complete | Redis 7: multi-part AOF (base + incr files + manifest), no buffer |
+
+## Lesson 29: TYPE, EXISTS, KEYS, and arity at the front door
+
+Small everyday commands, with two interesting bits.
+
+- `TYPE key` → `string` / `list` / `set` / `zset` / `hash` / `none`. A HyperLogLog says `string` (it is one) and a geo key says `zset` (it is one). A bloom filter says `MBbloom--`, the module type name RedisBloom registers.
+- `EXISTS k1 k2 k1` counts **every argument**, repeats included, so that's 2 if `k1` exists. It never touches the LRU clock.
+- `KEYS pattern` walks **the whole keyspace**. It's O(n) and blocks the single thread, which is why production code uses `SCAN`.
+
+### The glob matcher: a straight port of Redis's `stringmatchlen`
+
+```
+*        any run (even empty)        h*llo   → hllo, hello, heeeello
+?        exactly one character       h?llo   → hello, hallo   (not hllo)
+[ae]     one of                       h[ae]llo → hello, hallo
+[^e]     none of                      h[^e]llo → hallo, hxllo
+[a-c]    a range (reversed is fine)   [c-a] = [a-c]
+\*       a literal *
+```
+
+**Differential test:** 30 awkward keys (`""`, `[`, `]`, `\`, `a*b`, …) × 41 awkward patterns (`[]]`, `[abc` unterminated, `**`, `a\`, …) against real Redis. **41/41 identical.** The port keeps Redis's `skipLongerMatches` trick: once a `*` fails to match any suffix, longer tries can't succeed either, so `a*a*a*a*a*a*b` against `aaaa…` fails fast instead of taking exponential time.
+
+### Arity, checked once
+
+Before, each command checked its own argument count, and `TYPE` with no arguments would have crashed. Now `Eval` checks the command table's arity before dispatching, like Redis's `processCommand`. That also fixed a wrong error: a 5-word `GEOSEARCH` used to say "exactly one of BYRADIUS and BYBOX", but real Redis says `wrong number of arguments` first.
+
+## Lesson 30: Bloom filters, "definitely not" or "probably yes"
+
+"Is this username taken? Have we already sent this email? Has this user seen this post?" A set answers exactly but stores every item. A **bloom filter** stores **bits**: about 1.2 MB for a million items at 1% error, whatever the items look like.
+
+```
+BF.ADD seen "apple":   hash "apple" k=7 ways → set those 7 bits
+bits:  0 0 1 0 0 1 0 0 0 1 0 1 0 0 1 0 1 0 0 1 0 …
+           ▲     ▲       ▲   ▲     ▲   ▲     ▲
+
+BF.EXISTS seen "kiwi": check its 7 bits
+   any bit 0  → "definitely not"     (never wrong)
+   all bits 1 → "probably yes"       (wrong ~1% of the time: other items set them)
+```
+
+**No false negatives, ever. False positives at a rate you choose.** You can't delete (clearing a bit might erase someone else's), and you can't list the items.
+
+### Sizing: the textbook formulas
+
+```
+bits per item  b = −ln(p) / (ln 2)²        p = 0.01 → 9.59 bits
+hash count     k = ⌈ln 2 · b⌉              → 7
+total bits     m = ⌈n · b⌉                 n = 1,000 → 9,586 bits
+```
+
+### 7 hashes for the price of 2 (Kirsch–Mitzenmacher)
+
+```
+a = MurmurHash64A(item, seed 0xc6a4a7935bd1e995)
+b = MurmurHash64A(item, seed a)
+bit i = (a + i·b) mod m        for i = 0 … k−1
+```
+
+Two real hashes simulate k independent ones with no measurable loss. We reuse the MurmurHash64A from HyperLogLog (Lesson 25).
+
+### Scalable: when it fills up, grow a layer
+
+A filter sized for 100 items with 1,000 in it would say "yes" to everything. RedisBloom stacks layers instead:
+
+```
+layer 1: capacity 100,  p = 1%      ← full
+layer 2: capacity 200,  p = 0.5%    ← full        (expansion 2, error × 0.5)
+layer 3: capacity 400,  p = 0.25%   ← full
+layer 4: capacity 800,  p = 0.125%  ← new items go here
+EXISTS checks every layer; the total error stays under 1% + 0.5% + 0.25% + … < 2%
+```
+
+Each new layer gets **twice the room and half the error**, so the total error is bounded by a geometric series. `NONSCALING` turns this off (`ERR non scaling filter is full`).
+
+### Commands
+
+`BF.RESERVE key error capacity [EXPANSION n] [NONSCALING]`, `BF.ADD`, `BF.MADD`, `BF.EXISTS`, `BF.MEXISTS`, `BF.CARD`, `BF.INFO`, plus `BF.SCANDUMP` / `BF.LOADCHUNK`. A filter can't be rebuilt from its items (it doesn't keep them), so the AOF rewrite saves its **bits** with `BF.LOADCHUNK`.
+
+### Measured
+
+Reserved for 1M items at 1%, then 1M emails added:
+
+| | Result |
+| --- | --- |
+| False negatives (1M members checked) | **0** |
+| False positives (100k strangers checked) | **0.96%** (target 1%) |
+| Memory | **1.14 MB** |
+| `BF.CARD` | 998,281: about 1,700 adds were themselves false positives and returned 0 |
+
+The last row surprises people: `BF.CARD` counts **successful adds**, and an add of a new item can "fail" because the filter wrongly thinks it's already there.
+
+| Decision | Why | RedisBloom does |
+| --- | --- | --- |
+| Scalable layers, expansion 2, error × 0.5 | Bounded total error as it grows | Same defaults |
+| Double hashing with MurmurHash64A | k hashes for the cost of 2 | Same scheme and first seed |
+| AOF saves bits via `BF.LOADCHUNK` | Items aren't stored, so they can't be replayed | Same idea; its chunk format differs |
+| Verified with statistics, not bytes | No RedisBloom module on this machine to diff against | — |
+
+## Lesson 31: Benchmarking against real Redis (and the bug it found)
+
+`redis-benchmark` ships with Redis and speaks RESP, so it can hammer myredis exactly like Redis. Setup: both servers with the AOF on (`appendfsync everysec`), 50 clients, 300k requests per test, one JVM warmup run first. The full tables are in `docs/benchmarks-and-compatibility.md`.
+
+```
+                 one command per round trip        16 commands per round trip
+GET    Redis ████████████████ 142k               ████████████████ 2.17M
+     myredis ████████████████ 146k  (103%)       ████████          1.12M  (51%)
+SET    Redis ████████████████ 170k               ████████████████ 1.19M
+     myredis █████████         99k  (58%)        ██████▊           0.50M  (42%)
+```
+
+**How to read it:**
+- **Without pipelining, the network round trip dominates**, so both servers look alike.
+- **With pipelining you see the server itself.** There the JVM's allocations (a `String` per argument, a `byte[]` per reply) and our AOF encoding cost real throughput.
+- **`PING` stays at 71% even pipelined**, so the event loop isn't what's slow.
+
+### The bug: an "infinite hang" that was really O(n)
+
+The first run seemed to hang forever on `LRANGE_100`. The steps that found it:
+1. `jstack` showed the loop thread busy, not deadlocked.
+2. Running the suite piece by piece pinned it on one test: **712 ops/s at 70 ms per call**.
+3. Reading the code: `RedisList.range()` called `values()`, which decoded **all ~600,000 items** of the quicklist, then took 100.
+
+```
+before: decode every node ──► 600,000 Strings ──► subList(0, 100)
+after:  walk nodes, skip by count ──► decode only node 1 ──► 100 Strings
+
+node:   [ 0–1023 ][ 1024–2047 ][ 2048–3071 ] …
+LRANGE 0 99 → only the first node is touched
+```
+
+After the fix: **74,553 ops/s, about 100× faster**, the same approach as Redis's `quicklistGetIteratorAtIdx`. A unit test now checks ranges across many nodes against the full list.
+
+**A second find, by checking the doc's own claims:** the command-table rebuild in Lesson 27 had silently dropped `DISCARD`. It still worked, because it's routed before the table lookup, but the table was wrong. Counting commands against Redis's `COMMAND DOCS` caught it.
+
+### Ready for anyone to run
+
+- `mvn package` builds `target/myredis.jar` (the manifest names `Main`), so it starts with `java -jar target/myredis.jar`.
+- Redis-style flags: `--port`, `--bind`, `--maxkeys` (default **no limit**; it used to be a hard-coded 100), `--maxmemory-policy`, `--appendfsync`, `--aof`. Bad values fail fast with a clear message.
+- `scripts/benchmark.sh` reproduces the comparison.
+
+### How far from Redis?
+
+67 of Redis 8.6's 275 commands, plus 9 `BF.*`. That covers the everyday core: strings, lists, sets, hashes, sorted sets, expiry, transactions. Missing entirely: **Pub/Sub**, Streams, Lua scripting, bitmaps, blocking commands, replication, RDB, RESP3, and byte-based `maxmemory`.
+
+**Q: Can we add Pub/Sub?**
+Yes, and it's the most interesting gap, because it breaks our "reply to whoever asked" model:
+
+```
+today:      client A ──request──► loop ──reply──► client A        (always the sender)
+
+pub/sub:    client B: SUBSCRIBE news       → B enters "subscribed mode"
+            client A: PUBLISH news "hi"    → loop looks up channels["news"] = {B, C}
+                                           → pushes ["message","news","hi"] to B and C
+                                           → replies :2 to A
+```
+
+It needs:
+- a `channel → subscribers` map, plus pattern subscriptions (`PSUBSCRIBE news.*`, which can reuse our `Glob` port)
+- per-connection subscribed state (in RESP2 a subscribed client may only send (P)(UN)SUBSCRIBE, PING and QUIT)
+- **writing to other clients' sockets**: each connection gets an output buffer, flushed when the socket is writable (`OP_WRITE`), so one slow subscriber can't stall the loop
+
+Messages are fire-and-forget: a subscriber that's offline misses them. Redis Streams exist for when you need them kept.
+
+| Decision | Why | Redis does |
+| --- | --- | --- |
+| Benchmark with `redis-benchmark`, AOF on for both | Same tool, same durability, a fair fight | — |
+| Report unpipelined and pipelined numbers | Network-bound vs server-bound tell different stories | Redis docs do the same |
+| `LRANGE` walks quicklist nodes | O(S+N), not O(size) | Same |
+| `--maxkeys` defaults to no limit | A fresh install shouldn't evict at 100 keys | Redis default: no limit (`maxmemory 0`) |
 
 ## Coming next
 
-The next lessons follow DiceDB's commit order. Each one gets written up here once it's built.
+**Where we are against DiceDB.** Arpit's original series ends at its commit 14 (transactions) plus `cc5fd95` (background `BGREWRITEAOF`), and we've done both. After that, DiceDB's history turns into community add-ons (custom queues and stacks, bloom filters) in late 2022, then a ground-up rewrite with hundreds of commits from 2024. Neither is worth porting commit by commit, so from here on **myredis follows Redis itself**.
 
-| Next lesson | DiceDB commit | The idea |
-| --- | --- | --- |
-| WATCH | later | Optimistic locking: cancel a transaction if a watched key changed |
-| Hashes, sets, sorted sets | Redis 7 | Each with its compact encoding: listpack → hashtable, intset → hashtable, listpack → skiplist |
-| Geospatial (`GEOADD`, `GEOSEARCH`, `GEODIST`) | Redis | Geohash scores on a sorted set |
-| Incremental AOF | Redis | Log every write as it happens (`appendfsync everysec`) |
+**Already beyond DiceDB at that point:** lists (listpack + quicklist), sets (intset + listpack + hashtable), sorted sets (listpack + skiplist), geospatial search, hashes with an incrementally rehashing dict, SDS string growth, HyperLogLog (byte-identical to Redis 8.6), approximated LRU and LFU with an eviction pool, `WATCH`, an incremental AOF that survives `kill -9`, `KEYS` with Redis's exact glob rules, scalable bloom filters, `EXECABORT`, `OBJECT IDLETIME`, graceful shutdown, and Grafana monitoring.
+
+**The plan: done.**
+
+| # | Lesson | Built on | The idea | Status |
+| --- | --- | --- | --- | --- |
+| 1 | `WATCH` | transactions | Optimistic locking: abort `EXEC` if a watched key changed | ✅ Lesson 27 |
+| 2 | Incremental AOF | the AOF | Log every write as it happens (`appendfsync everysec`) | ✅ Lesson 28 |
+| 3 | `TYPE`, `KEYS`, `EXISTS` | the keyspace | Small everyday commands we skipped | ✅ Lesson 29 |
+| 4 | Bloom filters | — | The most interesting of DiceDB's community add-ons | ✅ Lesson 30 |
+
+**Bigger Redis features we could add after that, if you want:** Pub/Sub (`SUBSCRIBE` / `PUBLISH`), RDB snapshots (the binary dump file), Streams (`XADD`), and replication (a second server that copies the first).
 
 ## Decision log
 
@@ -2003,6 +3097,18 @@ Every choice where we did something different from DiceDB, or picked between rea
 
 | Lesson | Decision | Why | DiceDB / Redis does |
 | --- | --- | --- | --- |
+| 31 | `LRANGE` walks quicklist nodes; jar + CLI flags; `--maxkeys` unlimited by default | Found by benchmarking: 712 → 74,553 ops/s | Same as Redis |
+| 30 | Scalable bloom filter, double hashing, bits saved via `BF.LOADCHUNK` | Bounded error as it grows; items aren't kept | Same design as RedisBloom; its dump format differs |
+| 29 | Port `stringmatchlen`; check arity before dispatch | 41/41 patterns identical to Redis; no crashes on short commands | Same as Redis |
+| 28 | Append before reply, fsync ≤ 1/s on a thread, truncate torn tails, rewrite buffer | Survives `kill -9`; the loop never waits on the disk | Same as Redis ≤ 6; Redis 7 uses multi-part AOF |
+| 27 | WATCH: key → watchers, dirty on any successful write | One hook for every write command | Redis signals only on actual change |
+| 26 | LFU in the same 24 bits: Morris counter + lazy decay, shared eviction pool | No extra memory; one pool for both policies | Same as Redis 4.0+ |
+| 25 | HyperLogLog: decode, update, re-encode; verified against real Redis | Simple to follow, identical bytes | Same format and estimator as Redis; edits sparse in place |
+| 24 | SDS with greedy preallocation; APPEND copies embstr → raw | Amortised O(1) appends | Same as Redis |
+| 23 | Own `Dict` with incremental rehashing for big hashes | `HashMap` resizes all at once and would block the loop | Same design as Redis `dict.c`. DiceDB: Go maps |
+| 22 | Geohash score in a sorted set, 9-cell search + haversine | Same encoding and constants as Redis, verified against its docs | Same as Redis. DiceDB: no geo at this point |
+| 21 | listpack → skiplist + hash map, spans for rank, p = 1/4 | Same structure and limits as Redis | Same as Redis. DiceDB: no sorted sets |
+| 20 | intset → listpack → hashtable, byte-level intset with width upgrade | Same encodings and limits as Redis 7.2 | Same as Redis. DiceDB: no sets |
 | 19 | Snapshot on the event loop, write on a background thread | The JVM cannot fork; no locks needed | Redis: fork + copy-on-write. DiceDB: raw fork syscall |
 | 18 | Byte-level listpack + quicklist of listpacks (8 KB nodes) | Same layout and limits as Redis 7 | Same as Redis. DiceDB: no lists at this point |
 | 17 | Command table with arity; queuing errors make EXEC abort | Never run a half-valid batch | Same as Redis. DiceDB: queues anything |
