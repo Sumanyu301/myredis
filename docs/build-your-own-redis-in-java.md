@@ -95,7 +95,7 @@ Every type has a **compact encoding** for small values and a **general one** for
 | --- | --- | --- |
 | `config` | `ServerOptions` | Command-line flags (`--port`, `--maxkeys`, …) and their defaults |
 | `server` | `AsyncTcpServer` | The event loop: Selector, accept, read, write, shutdown |
-| | `Connection`, `QueryBuffer` | Per-client state: unread bytes and the open transaction |
+| | `Connection`, `QueryBuffer` | Per-client state: unread bytes, the open transaction, the output queue |
 | | `RequestHandler` | Bytes in → commands → replies out; AOF replay and save |
 | `core` | `Resp` | Encode and decode RESP |
 | | `Eval`, `CommandTable` | What each command does; arity and READ/WRITE flags; the after-write hook (WATCH + AOF) |
@@ -104,6 +104,7 @@ Every type has a **compact encoding** for small values and a **general one** for
 | | `LruClock`, `Lfu`, `EvictionPool`, `RandomKeySet` | Approximated LRU, LFU counters and random sampling |
 | | `Aof` | Append buffer, fsync policy, background + auto rewrite with a rewrite buffer |
 | | `Transaction` | The MULTI queue, watched keys and the dirty flag |
+| | `PubSub`, `Subscriber` | Channel and pattern indexes; one client's subscriptions and where its messages go |
 | | `Listpack`, `Quicklist`, `RedisList` | Lists |
 | | `Intset`, `RedisSet` | Sets |
 | | `Skiplist`, `RedisSortedSet`, `ScoreRange`, `Scores` | Sorted sets |
@@ -116,7 +117,7 @@ Every type has a **compact encoding** for small values and a **general one** for
 
 ### Where we are
 
-DiceDB's original series is finished (Lessons 1–17 and 19). Lists, sets, sorted sets, geo, hashes, string growth, HyperLogLog, LFU, `WATCH`, incremental AOF, keyspace commands and bloom filters (18, 20–30) and a benchmark against real Redis (31) are our own steps, built straight from Redis and RedisBloom. **The roadmap is complete.** See **Coming next** at the end for optional extras.
+DiceDB's original series is finished (Lessons 1–17 and 19). Lists, sets, sorted sets, geo, hashes, string growth, HyperLogLog, LFU, `WATCH`, incremental AOF, keyspace commands and bloom filters (18, 20–30), a benchmark against real Redis (31) and Pub/Sub (32) are our own steps, built straight from Redis and RedisBloom. **The roadmap is complete.** See **Coming next** at the end for optional extras.
 
 ## Lesson 1: Project setup
 
@@ -3074,6 +3075,67 @@ Messages are fire-and-forget: a subscriber that's offline misses them. Redis Str
 | `LRANGE` walks quicklist nodes | O(S+N), not O(size) | Same |
 | `--maxkeys` defaults to no limit | A fresh install shouldn't evict at 100 keys | Redis default: no limit (`maxmemory 0`) |
 
+## Lesson 32: Pub/Sub, or writing to a client that didn't ask
+
+Until now every reply went back to whoever sent the command. Pub/Sub breaks that rule: `PUBLISH` from one client has to land on other clients' sockets.
+
+```
+client B: SUBSCRIBE news        ──►  channels["news"] = {B}       B is now in "subscribed mode"
+client C: PSUBSCRIBE n*         ──►  patterns["n*"]   = {C}
+client A: PUBLISH news "hi"     ──►  B gets  ["message",  "news", "hi"]
+                                     C gets  ["pmessage", "n*", "news", "hi"]
+                                     A gets  :2   (how many received it)
+```
+
+### The data structures
+
+- **`PubSub`** keeps two indexes: `channel → subscribers` and `pattern → subscribers`.
+- **`Subscriber`** is one per connection. It holds that client's own channels and patterns, so `UNSUBSCRIBE` with no arguments and disconnect cleanup are cheap.
+- Pattern matching reuses `Glob` from Lesson 29. `PUBLISH` checks every pattern, so it costs O(subscribers + patterns), the same as Redis.
+- Empty channels are removed from the map, so `PUBSUB CHANNELS` lists only live ones.
+
+### Subscribed mode
+
+Once a RESP2 client subscribes, it may only send `(P)SUBSCRIBE`, `(P)UNSUBSCRIBE`, `PING` (and `QUIT` / `RESET`). Anything else gets Redis's exact error. `PING` even changes shape: it returns `["pong", ""]` instead of `+PONG`, because a subscribed client's connection is now a stream of arrays.
+
+Each reply carries the client's **running subscription count** (channels + patterns). When it reaches 0, the client is back to normal.
+
+### The hard part: output buffers
+
+Before, the loop wrote each reply with a spin loop (`while (hasRemaining) write`). That's fine when the client just asked and is reading. A subscriber might not be reading at all.
+
+```
+before:  read A ─► handle ─► write A until done           (blocks if A stops reading!)
+
+after:   read A ─► handle ─► enqueue reply on A
+                       └─► PUBLISH: enqueue message on B, C; mark B, C "awaiting flush"
+         end of loop pass ─► write each awaiting socket as far as the kernel accepts
+                             leftover? register OP_WRITE ─► the Selector wakes us when there's room
+```
+
+- **`Connection`** now has an output queue of `ByteBuffer`s and a byte count.
+- **Non-blocking writes:** `write()` takes what the kernel buffer can hold and returns. Leftovers wait for `OP_WRITE`, so the loop never waits on a slow socket.
+- **A limit:** if a subscriber falls more than **32 MB** behind, it's disconnected, like Redis's `client-output-buffer-limit pubsub 32mb`. Otherwise one stalled consumer would eat all the RAM.
+
+**Tested:** a subscriber with a 4 KB receive buffer that never reads, flooded with 10 KB messages. After about 3,400 queued messages (32 MB) it was cut off, and a third client's `PING` was answered mid-flood. A re-run of the benchmark showed no slowdown for normal replies.
+
+### Matched against real Redis
+
+22 out of 22 steps were byte-identical to Redis 8.6, including the odd cases: `UNSUBSCRIBE` with nothing to leave (`[unsubscribe, nil, 0]`), `SUBSCRIBE` queued in `MULTI` and run at `EXEC`, and `PUBSUB NUMSUB` for a channel nobody watches.
+
+**Q: Is a published message saved?**
+No. Pub/Sub is fire-and-forget. Nothing goes to the AOF, and a subscriber that's offline misses it. If you need messages kept and replayed, that's what Redis Streams are for.
+
+**Q: Why might a debugging session lie to you?**
+During testing, the flood "never" triggered the limit. The bug was in my test: `$4\r\nflood` declares 4 bytes for a 5-byte word, so the client subscribed to `floo`. Lesson: check the reply to your own setup step before trusting the experiment.
+
+| Decision | Why | Redis does |
+| --- | --- | --- |
+| Per-connection output queue + `OP_WRITE` | A slow reader can't stall the loop | Same (`clientReplyBlock` list + writable handler) |
+| Disconnect subscribers 32 MB behind | Bounded memory per client | Same default hard limit for pubsub clients |
+| Pub/Sub commands are READ and never logged | Messages aren't data | Same |
+| Insertion order for `UNSUBSCRIBE` with no args | Predictable | Redis uses its dict's order; clients don't rely on it |
+
 ## Coming next
 
 **Where we are against DiceDB.** Arpit's original series ends at its commit 14 (transactions) plus `cc5fd95` (background `BGREWRITEAOF`), and we've done both. After that, DiceDB's history turns into community add-ons (custom queues and stacks, bloom filters) in late 2022, then a ground-up rewrite with hundreds of commits from 2024. Neither is worth porting commit by commit, so from here on **myredis follows Redis itself**.
@@ -3089,7 +3151,7 @@ Messages are fire-and-forget: a subscriber that's offline misses them. Redis Str
 | 3 | `TYPE`, `KEYS`, `EXISTS` | the keyspace | Small everyday commands we skipped | ✅ Lesson 29 |
 | 4 | Bloom filters | — | The most interesting of DiceDB's community add-ons | ✅ Lesson 30 |
 
-**Bigger Redis features we could add after that, if you want:** Pub/Sub (`SUBSCRIBE` / `PUBLISH`), RDB snapshots (the binary dump file), Streams (`XADD`), and replication (a second server that copies the first).
+**Bigger Redis features we could add after that, if you want:** ~~Pub/Sub~~ (✅ Lesson 32), blocking commands (`BLPOP`, which reuses Pub/Sub's output queues), RDB snapshots (the binary dump file), Streams (`XADD`), and replication (a second server that copies the first).
 
 ## Decision log
 
@@ -3097,6 +3159,7 @@ Every choice where we did something different from DiceDB, or picked between rea
 
 | Lesson | Decision | Why | DiceDB / Redis does |
 | --- | --- | --- | --- |
+| 32 | Pub/Sub with per-connection output queues and `OP_WRITE`; 32 MB subscriber limit | The server must write to clients that didn't ask, without ever blocking | Same as Redis |
 | 31 | `LRANGE` walks quicklist nodes; jar + CLI flags; `--maxkeys` unlimited by default | Found by benchmarking: 712 → 74,553 ops/s | Same as Redis |
 | 30 | Scalable bloom filter, double hashing, bits saved via `BF.LOADCHUNK` | Bounded error as it grows; items aren't kept | Same design as RedisBloom; its dump format differs |
 | 29 | Port `stringmatchlen`; check arity before dispatch | 41/41 patterns identical to Redis; no crashes on short commands | Same as Redis |

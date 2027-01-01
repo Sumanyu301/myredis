@@ -9,16 +9,20 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Locale;
+import java.util.Set;
 
 public final class Eval {
 
     private static final long TTL_KEY_MISSING = -2;
     private static final long TTL_NO_EXPIRY = -1;
+    private static final Set<String> ALLOWED_WHEN_SUBSCRIBED =
+            Set.of("SUBSCRIBE", "UNSUBSCRIBE", "PSUBSCRIBE", "PUNSUBSCRIBE", "PING");
 
     private final Store store;
     private final InstantSource clock;
     private final Aof aof;
     private final int listMaxListpackBytes;
+    private final PubSub pubSub = new PubSub();
     private boolean loading;
     private List<List<String>> transactionLog;
 
@@ -39,18 +43,131 @@ public final class Eval {
     }
 
     public byte[] evalAndRespond(RedisCmd cmd, Transaction transaction) {
+        return evalAndRespond(cmd, transaction, Subscriber.discarding());
+    }
+
+    public byte[] evalAndRespond(RedisCmd cmd, Transaction transaction, Subscriber subscriber) {
+        if (subscriber.isSubscribed() && CommandTable.exists(cmd.cmd())
+                && !ALLOWED_WHEN_SUBSCRIBED.contains(cmd.cmd())) {
+            return Resp.encodeError("ERR Can't execute '" + cmd.cmd().toLowerCase(Locale.ROOT)
+                    + "': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context");
+        }
         return switch (cmd.cmd()) {
             case "MULTI" -> evalMulti(transaction);
-            case "EXEC" -> evalExec(transaction);
+            case "EXEC" -> evalExec(transaction, subscriber);
             case "DISCARD" -> evalDiscard(transaction);
             case "WATCH" -> evalWatch(cmd, transaction);
             case "UNWATCH" -> transaction.isActive() ? queue(cmd, transaction) : evalUnwatch(transaction);
-            default -> transaction.isActive() ? queue(cmd, transaction) : evalAndRespond(cmd);
+            default -> transaction.isActive() ? queue(cmd, transaction) : evalForClient(cmd, subscriber);
         };
     }
 
     public void forget(Transaction transaction) {
         store.unwatchAll(transaction);
+    }
+
+    public void forget(Subscriber subscriber) {
+        pubSub.forget(subscriber);
+    }
+
+    private byte[] evalForClient(RedisCmd cmd, Subscriber subscriber) {
+        if (CommandTable.exists(cmd.cmd()) && !CommandTable.hasValidArity(cmd)) {
+            return wrongNumberOfArguments(cmd.cmd().toLowerCase(Locale.ROOT));
+        }
+        return switch (cmd.cmd()) {
+            case "SUBSCRIBE" -> evalSubscribe(cmd.args(), subscriber);
+            case "PSUBSCRIBE" -> evalPsubscribe(cmd.args(), subscriber);
+            case "UNSUBSCRIBE" -> evalUnsubscribe(cmd.args(), subscriber);
+            case "PUNSUBSCRIBE" -> evalPunsubscribe(cmd.args(), subscriber);
+            case "PING" -> subscriber.isSubscribed() ? subscribedPing(cmd.args()) : evalAndRespond(cmd);
+            default -> evalAndRespond(cmd);
+        };
+    }
+
+    private byte[] evalSubscribe(List<String> channels, Subscriber subscriber) {
+        ByteArrayOutputStream replies = new ByteArrayOutputStream();
+        for (String channel : channels) {
+            pubSub.subscribe(subscriber, channel);
+            replies.writeBytes(subscriptionReply("subscribe", channel, subscriber));
+        }
+        return replies.toByteArray();
+    }
+
+    private byte[] evalPsubscribe(List<String> patterns, Subscriber subscriber) {
+        ByteArrayOutputStream replies = new ByteArrayOutputStream();
+        for (String pattern : patterns) {
+            pubSub.psubscribe(subscriber, pattern);
+            replies.writeBytes(subscriptionReply("psubscribe", pattern, subscriber));
+        }
+        return replies.toByteArray();
+    }
+
+    private byte[] evalUnsubscribe(List<String> channels, Subscriber subscriber) {
+        List<String> targets = channels.isEmpty() ? subscriber.channelList() : channels;
+        if (targets.isEmpty()) {
+            return subscriptionReply("unsubscribe", null, subscriber);
+        }
+        ByteArrayOutputStream replies = new ByteArrayOutputStream();
+        for (String channel : targets) {
+            pubSub.unsubscribe(subscriber, channel);
+            replies.writeBytes(subscriptionReply("unsubscribe", channel, subscriber));
+        }
+        return replies.toByteArray();
+    }
+
+    private byte[] evalPunsubscribe(List<String> patterns, Subscriber subscriber) {
+        List<String> targets = patterns.isEmpty() ? subscriber.patternList() : patterns;
+        if (targets.isEmpty()) {
+            return subscriptionReply("punsubscribe", null, subscriber);
+        }
+        ByteArrayOutputStream replies = new ByteArrayOutputStream();
+        for (String pattern : targets) {
+            pubSub.punsubscribe(subscriber, pattern);
+            replies.writeBytes(subscriptionReply("punsubscribe", pattern, subscriber));
+        }
+        return replies.toByteArray();
+    }
+
+    private static byte[] subscriptionReply(String kind, String name, Subscriber subscriber) {
+        ByteArrayOutputStream reply = new ByteArrayOutputStream();
+        reply.writeBytes("*3\r\n".getBytes(StandardCharsets.ISO_8859_1));
+        reply.writeBytes(Resp.encode(kind, false));
+        reply.writeBytes(name == null ? Resp.encodeNil() : Resp.encode(name, false));
+        reply.writeBytes(Resp.encodeInteger(subscriber.subscriptionCount()));
+        return reply.toByteArray();
+    }
+
+    private static byte[] subscribedPing(List<String> args) {
+        if (args.size() >= 2) {
+            return wrongNumberOfArguments("ping");
+        }
+        return Resp.encodeArray(List.of("pong", args.isEmpty() ? "" : args.get(0)));
+    }
+
+    private byte[] evalPublish(List<String> args) {
+        return Resp.encodeInteger(pubSub.publish(args.get(0), args.get(1)));
+    }
+
+    private byte[] evalPubsub(List<String> args) {
+        String subcommand = args.get(0).toUpperCase(Locale.ROOT);
+        return switch (subcommand) {
+            case "CHANNELS" -> args.size() > 3
+                    ? wrongNumberOfArguments("pubsub|channels")
+                    : Resp.encodeArray(pubSub.activeChannels(args.size() == 2 ? args.get(1) : null));
+            case "NUMSUB" -> {
+                ByteArrayOutputStream reply = new ByteArrayOutputStream();
+                reply.writeBytes(("*" + (args.size() - 1) * 2 + "\r\n").getBytes(StandardCharsets.ISO_8859_1));
+                for (String channel : args.subList(1, args.size())) {
+                    reply.writeBytes(Resp.encode(channel, false));
+                    reply.writeBytes(Resp.encodeInteger(pubSub.subscriberCount(channel)));
+                }
+                yield reply.toByteArray();
+            }
+            case "NUMPAT" -> args.size() != 1
+                    ? wrongNumberOfArguments("pubsub|numpat")
+                    : Resp.encodeInteger(pubSub.patternCount());
+            default -> Resp.encodeError("ERR unknown subcommand '" + args.get(0) + "'. Try PUBSUB HELP.");
+        };
     }
 
     private byte[] evalWatch(RedisCmd cmd, Transaction transaction) {
@@ -104,7 +221,7 @@ public final class Eval {
         return Resp.encode("QUEUED", true);
     }
 
-    private byte[] evalExec(Transaction transaction) {
+    private byte[] evalExec(Transaction transaction, Subscriber subscriber) {
         if (!transaction.isActive()) {
             return Resp.encodeError("ERR EXEC without MULTI");
         }
@@ -124,7 +241,7 @@ public final class Eval {
         transactionLog = new ArrayList<>();
         try {
             for (RedisCmd cmd : queued) {
-                replies.writeBytes(cmd.cmd().equals("UNWATCH") ? Resp.encode("OK", true) : evalAndRespond(cmd));
+                replies.writeBytes(cmd.cmd().equals("UNWATCH") ? Resp.encode("OK", true) : evalForClient(cmd, subscriber));
             }
         } finally {
             List<List<String>> logged = transactionLog;
@@ -205,6 +322,8 @@ public final class Eval {
     private byte[] dispatch(RedisCmd cmd) {
         return switch (cmd.cmd()) {
             case "PING" -> evalPing(cmd.args());
+            case "PUBLISH" -> evalPublish(cmd.args());
+            case "PUBSUB" -> evalPubsub(cmd.args());
             case "ECHO" -> evalEcho(cmd.args());
             case "SET" -> evalSet(cmd.args());
             case "GET" -> evalGet(cmd.args());

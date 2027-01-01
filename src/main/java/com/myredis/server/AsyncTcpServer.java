@@ -10,6 +10,9 @@ import java.nio.channels.Selector;
 import java.nio.channels.ServerSocketChannel;
 import java.nio.channels.SocketChannel;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -17,6 +20,7 @@ public class AsyncTcpServer {
 
     private static final int MAX_CLIENTS = 20000;
     private static final long ACTIVE_EXPIRY_INTERVAL_NANOS = TimeUnit.MILLISECONDS.toNanos(100);
+    private static final long SUBSCRIBER_OUTPUT_LIMIT_BYTES = 32L * 1024 * 1024;
 
     private final String host;
     private final int port;
@@ -26,6 +30,7 @@ public class AsyncTcpServer {
     private final CountDownLatch stopped = new CountDownLatch(1);
     private volatile boolean shutdownRequested = false;
     private volatile Selector selector;
+    private final Set<SelectionKey> awaitingFlush = new LinkedHashSet<>();
     private int concurrentClients = 0;
 
     public AsyncTcpServer(String host, int port) {
@@ -113,10 +118,16 @@ public class AsyncTcpServer {
 
                     if (key.isAcceptable()) {
                         accept(server, selector);
-                    } else if (key.isReadable()) {
-                        serve(key);
+                    } else {
+                        if (key.isValid() && key.isWritable()) {
+                            flush(key);
+                        }
+                        if (key.isValid() && key.isReadable()) {
+                            serve(key);
+                        }
                     }
                 }
+                flushPushedMessages();
             }
             shutDown(selector);
         }
@@ -147,7 +158,8 @@ public class AsyncTcpServer {
                 return;
             }
             client.configureBlocking(false);
-            client.register(selector, SelectionKey.OP_READ, new Connection());
+            SelectionKey key = client.register(selector, SelectionKey.OP_READ);
+            key.attach(new Connection(connection -> awaitingFlush.add(key)));
             concurrentClients++;
             System.out.println("Client connected from " + client.getRemoteAddress()
                     + " (concurrent clients: " + concurrentClients + ")");
@@ -173,27 +185,53 @@ public class AsyncTcpServer {
             QueryBuffer pending = connection.buffer();
             pending.append(readBuffer.array(), n);
             if (pending.size() > RequestHandler.MAX_QUERY_BUFFER_BYTES) {
-                writeFully(client, RequestHandler.queryBufferLimitReply());
+                connection.enqueue(RequestHandler.queryBufferLimitReply());
+                connection.writeTo(client);
                 disconnect(key);
                 return;
             }
-            writeFully(client, handler.handle(pending, connection.transaction()));
+            connection.enqueue(handler.handle(pending, connection.transaction(), connection.subscriber()));
+            flush(key);
         } catch (IOException e) {
             disconnect(key);
         }
     }
 
-    private static void writeFully(SocketChannel client, byte[] bytes) throws IOException {
-        ByteBuffer reply = ByteBuffer.wrap(bytes);
-        while (reply.hasRemaining()) {
-            client.write(reply);
+    private void flushPushedMessages() {
+        for (SelectionKey key : List.copyOf(awaitingFlush)) {
+            awaitingFlush.remove(key);
+            if (key.isValid()) {
+                flush(key);
+            }
+        }
+    }
+
+    private void flush(SelectionKey key) {
+        Connection connection = (Connection) key.attachment();
+        try {
+            if (connection.writeTo((SocketChannel) key.channel())) {
+                key.interestOps(SelectionKey.OP_READ);
+            } else if (connection.subscriber().isSubscribed()
+                    && connection.pendingBytes() > SUBSCRIBER_OUTPUT_LIMIT_BYTES) {
+                System.out.println("Disconnecting a subscriber that is "
+                        + connection.pendingBytes() + " bytes behind");
+                disconnect(key);
+            } else {
+                key.interestOps(SelectionKey.OP_READ | SelectionKey.OP_WRITE);
+            }
+        } catch (IOException e) {
+            disconnect(key);
         }
     }
 
     private void disconnect(SelectionKey key) {
-        if (key.attachment() instanceof Connection connection) {
-            handler.forget(connection.transaction());
+        if (!key.isValid()) {
+            return;
         }
+        if (key.attachment() instanceof Connection connection) {
+            handler.forget(connection.transaction(), connection.subscriber());
+        }
+        awaitingFlush.remove(key);
         key.cancel();
         try {
             key.channel().close();

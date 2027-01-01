@@ -11,7 +11,7 @@ How close is a from-scratch Java Redis to the real thing? This page measures it 
 | Writes (`SET`, no pipelining) | 170k ops/s | 99k ops/s (58%) |
 | Pipelined `GET` (16 per round trip) | 2.17M ops/s | 1.12M ops/s (51%) |
 | Memory after the run | 14 MB RSS | ~500 MB RSS (mostly JVM heap reservation) |
-| Commands | 275 | 67 of them, plus 9 `BF.*` bloom filter commands |
+| Commands | 275 | 73 of them, plus 9 `BF.*` bloom filter commands |
 | Survives `kill -9` | Yes (AOF) | Yes (AOF, verified) |
 | Byte-identical data | — | HyperLogLog bytes, listpack layout, geohash scores |
 
@@ -116,14 +116,14 @@ Run myredis with a heap cap (`java -Xmx256m -jar target/myredis.jar`) to bound i
 | string | 6 / 25 | `SET` `GET` `INCR` `APPEND` `STRLEN` `GETRANGE` | `MSET`/`MGET`, `INCRBY`, `DECR`, `SETNX`, `GETEX` |
 | connection | 3 / 8 | `PING` `ECHO` `CLIENT` (stub) | `HELLO` (RESP3), `AUTH`, `SELECT` |
 | server | 5 / 31 | `INFO` `CONFIG GET/SET` (2 options) `BGREWRITEAOF` `DEBUG` `LATENCY` (stub) | `DBSIZE`, `FLUSHALL`, `SAVE`/`BGSAVE`, `SLOWLOG`, `ACL` |
-| **pubsub** | **0 / 9** | — | `SUBSCRIBE` `PUBLISH` `PSUBSCRIBE` |
+| pubsub | 6 / 9 | `SUBSCRIBE` `UNSUBSCRIBE` `PSUBSCRIBE` `PUNSUBSCRIBE` `PUBLISH` `PUBSUB`, replies byte-identical | Sharded `SSUBSCRIBE` / `SPUBLISH` (cluster only) |
 | **stream** | **0 / 19** | — | `XADD` `XREAD` consumer groups |
 | **scripting** | **0 / 8** | — | `EVAL`, functions (Lua) |
 | **bitmap** | **0 / 7** | — | `SETBIT` `BITCOUNT` `BITFIELD` |
 | cluster / module | 0 / 17 | — | Sharding, modules API |
-| **Total** | **67 / 275 (24%)** | plus 9 RedisBloom-style `BF.*` commands | |
+| **Total** | **73 / 275 (27%)** | plus 9 RedisBloom-style `BF.*` commands | |
 
-24% of commands sounds small, but it covers the commands most applications use most of the time: strings, lists, sets, hashes, sorted sets, expiry, transactions.
+27% of commands sounds small, but it covers the commands most applications use most of the time: strings, lists, sets, hashes, sorted sets, expiry, transactions, pub/sub.
 
 ### Beyond commands: the features that make Redis "Redis"
 
@@ -142,7 +142,7 @@ Run myredis with a heap cap (`java -Xmx256m -jar target/myredis.jar`) to bound i
 | Encodings: int / embstr / raw, listpack, quicklist, intset, skiplist, hashtable | ✅ | ✅ same thresholds |
 | Incremental rehashing | ✅ | ✅ (hashes) |
 | `MULTI` / `EXEC` / `WATCH` | ✅ | ✅ replies identical |
-| **Pub/Sub** | ✅ | ❌ |
+| Pub/Sub (channels + patterns) | ✅ | ✅ slow subscribers cut off at 32 MB, like Redis's `client-output-buffer-limit pubsub` |
 | Blocking commands (`BLPOP`, `XREAD BLOCK`) | ✅ | ❌ |
 | Keyspace notifications | ✅ | ❌ |
 | Multiple databases (`SELECT`) | ✅ | ❌ one keyspace |
@@ -153,8 +153,8 @@ Run myredis with a heap cap (`java -Xmx256m -jar target/myredis.jar`) to bound i
 
 ### What would close the gap fastest
 
-1. **Pub/Sub:** the biggest missing *feature*. It needs per-client subscription state and push messages, both natural fits for our event loop (see below).
-2. **Blocking commands (`BLPOP`):** a client parks until a key gets data. This builds on the same "wake a waiting client" machinery as Pub/Sub.
+1. **Blocking commands (`BLPOP`):** a client parks until a key gets data. Pub/Sub already gave us the hard part: per-client output queues, so the server can write to a client that didn't just ask.
+2. **Streams:** the persistent cousin of Pub/Sub, where messages are kept and consumer groups track what each reader has seen.
 3. **`SCAN` and the common missing commands** (`MGET`/`MSET`, `INCRBY`, `ZREVRANGE`, `HMGET`): mostly small, because the data structures already exist.
 4. **Byte-based `maxmemory`:** estimate each object's size, and evict by bytes instead of key count.
 5. **RDB snapshots:** a compact binary format to go with the AOF.

@@ -66,7 +66,7 @@ Measured with Redis's own `redis-benchmark` against Redis 8.6.2, both with the A
 | `GET`, one command per round trip | 142k ops/s | **146k ops/s (103%)** |
 | `SET`, one command per round trip | 170k ops/s | 99k ops/s (58%) |
 | `GET`, 16 commands per round trip | 2.17M ops/s | 1.12M ops/s (51%) |
-| Commands | 275 | 67 + 9 bloom filter commands |
+| Commands | 275 | 73 + 9 bloom filter commands |
 
 Full tables (p50 / p99 latency for every command), where the gap comes from, memory, and a group-by-group compatibility map: **[docs/benchmarks-and-compatibility.md](docs/benchmarks-and-compatibility.md)**. Reproduce it with `scripts/benchmark.sh`.
 
@@ -85,6 +85,7 @@ Full tables (p50 / p99 latency for every command), where the gap comes from, mem
 | **Geospatial** | `GEOADD` stores a 52-bit **geohash** as a sorted set score. `GEOSEARCH` scans the 9 surrounding cells and filters by haversine distance. Scores, distances and hashes match Redis's docs exactly |
 | **Hashes** | A listpack while small, then our own hash table with Redis-style **incremental rehashing**: a resize moves one bucket per command, so it never pauses the server |
 | **String growth** | `APPEND` turns an embstr into a growable **SDS** buffer that doubles its spare room (then grows +1 MB at a time). `DEBUG SDSLEN` shows it live |
+| **Pub/Sub** | `SUBSCRIBE` / `PSUBSCRIBE` / `PUBLISH`, with replies byte-identical to Redis. Each client has an output queue, and the loop writes only when a socket can take it (`OP_WRITE`), so a stalled subscriber never blocks anyone. Past 32 MB behind, it's disconnected, like Redis's `client-output-buffer-limit pubsub` |
 | **Bloom filters** | `BF.ADD` / `BF.EXISTS` and friends: scalable layers (2× capacity, ½ error each), double hashing with MurmurHash64A. Measured 0 false negatives and 0.96% false positives at a 1% target, 1.14 MB for 1M items |
 | **HyperLogLog** | Count unique items in 12 KB with ~0.81% error. Sparse then dense encoding, MurmurHash64A and the Ertl estimator: **byte-for-byte identical to real Redis 8.6** |
 | **Object encodings** | `int` / `embstr` / `raw` for strings, `listpack` / `quicklist` for lists, `intset` / `listpack` / `hashtable` for sets, `listpack` / `skiplist` for sorted sets, `listpack` / `hashtable` for hashes, decided the way Redis does |
@@ -95,7 +96,7 @@ Full tables (p50 / p99 latency for every command), where the gap comes from, mem
 
 ## 📜 Commands
 
-`PING` · `ECHO` · `SET` (with `EX`, `PXAT`) · `GET` · `DEL` · `EXPIRE` · `TTL` · `INCR` · `APPEND` · `STRLEN` · `GETRANGE` · `LPUSH` · `RPUSH` · `LPOP` · `RPOP` · `LLEN` · `LRANGE` · `SADD` · `SREM` · `SISMEMBER` · `SMEMBERS` · `SCARD` · `SINTER` · `SUNION` · `SDIFF` · `ZADD` · `ZINCRBY` · `ZREM` · `ZSCORE` · `ZCARD` · `ZRANK` · `ZRANGE` · `ZRANGEBYSCORE` · `GEOADD` · `GEOPOS` · `GEODIST` · `GEOHASH` · `GEOSEARCH` · `HSET` · `HGET` · `HDEL` · `HEXISTS` · `HLEN` · `HGETALL` · `HKEYS` · `HVALS` · `HINCRBY` · `PFADD` · `PFCOUNT` · `PFMERGE` · `PFDEBUG ENCODING` · `BF.RESERVE` · `BF.ADD` · `BF.MADD` · `BF.EXISTS` · `BF.MEXISTS` · `BF.CARD` · `BF.INFO` · `BF.SCANDUMP` · `BF.LOADCHUNK` · `TYPE` · `EXISTS` · `KEYS` · `PEXPIREAT` · `INFO` · `OBJECT ENCODING` · `OBJECT FREQ` · `CONFIG GET/SET maxmemory-policy / appendfsync` · `OBJECT IDLETIME` · `MULTI` · `EXEC` · `DISCARD` · `WATCH` · `UNWATCH` · `BGREWRITEAOF` · `DEBUG SLEEP` / `SDSLEN` · `CLIENT` / `LATENCY` (stubs for monitoring tools)
+`PING` · `ECHO` · `SET` (with `EX`, `PXAT`) · `GET` · `DEL` · `EXPIRE` · `TTL` · `INCR` · `APPEND` · `STRLEN` · `GETRANGE` · `LPUSH` · `RPUSH` · `LPOP` · `RPOP` · `LLEN` · `LRANGE` · `SADD` · `SREM` · `SISMEMBER` · `SMEMBERS` · `SCARD` · `SINTER` · `SUNION` · `SDIFF` · `ZADD` · `ZINCRBY` · `ZREM` · `ZSCORE` · `ZCARD` · `ZRANK` · `ZRANGE` · `ZRANGEBYSCORE` · `GEOADD` · `GEOPOS` · `GEODIST` · `GEOHASH` · `GEOSEARCH` · `HSET` · `HGET` · `HDEL` · `HEXISTS` · `HLEN` · `HGETALL` · `HKEYS` · `HVALS` · `HINCRBY` · `PFADD` · `PFCOUNT` · `PFMERGE` · `PFDEBUG ENCODING` · `BF.RESERVE` · `BF.ADD` · `BF.MADD` · `BF.EXISTS` · `BF.MEXISTS` · `BF.CARD` · `BF.INFO` · `BF.SCANDUMP` · `BF.LOADCHUNK` · `TYPE` · `EXISTS` · `KEYS` · `PEXPIREAT` · `INFO` · `OBJECT ENCODING` · `OBJECT FREQ` · `CONFIG GET/SET maxmemory-policy / appendfsync` · `OBJECT IDLETIME` · `MULTI` · `EXEC` · `DISCARD` · `WATCH` · `UNWATCH` · `SUBSCRIBE` · `UNSUBSCRIBE` · `PSUBSCRIBE` · `PUNSUBSCRIBE` · `PUBLISH` · `PUBSUB CHANNELS/NUMSUB/NUMPAT` · `BGREWRITEAOF` · `DEBUG SLEEP` / `SDSLEN` · `CLIENT` / `LATENCY` (stubs for monitoring tools)
 
 ## 🏗️ How it fits together
 
@@ -131,7 +132,7 @@ Open <http://localhost:3000/d/myredis> and watch the key count climb to the limi
 mvn test
 ```
 
-229 tests. Time and randomness are injected (`InstantSource`, `RandomGenerator`), so expiry, eviction and fsync timing are tested deterministically, without any `sleep()`. Several suites use vectors taken from real Redis 8.6 (HyperLogLog bytes, geohash scores, `KEYS` glob results).
+240 tests. Time and randomness are injected (`InstantSource`, `RandomGenerator`), so expiry, eviction and fsync timing are tested deterministically, without any `sleep()`. Several suites use vectors taken from real Redis 8.6 (HyperLogLog bytes, geohash scores, `KEYS` glob results).
 
 ## 📚 The write-up
 

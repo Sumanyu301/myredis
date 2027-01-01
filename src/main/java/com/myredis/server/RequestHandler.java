@@ -7,6 +7,7 @@ import com.myredis.core.Eval;
 import com.myredis.core.RedisCmd;
 import com.myredis.core.Resp;
 import com.myredis.core.Store;
+import com.myredis.core.Subscriber;
 import com.myredis.core.Transaction;
 
 import java.io.ByteArrayOutputStream;
@@ -55,6 +56,10 @@ final class RequestHandler {
     }
 
     byte[] handle(QueryBuffer buffer, Transaction transaction) {
+        return handle(buffer, transaction, Subscriber.discarding());
+    }
+
+    byte[] handle(QueryBuffer buffer, Transaction transaction, Subscriber subscriber) {
         ByteArrayOutputStream replies = new ByteArrayOutputStream();
         byte[] data = buffer.bytes();
         int consumed = 0;
@@ -74,7 +79,7 @@ final class RequestHandler {
                 break;
             }
             consumed += decoded.delta();
-            replies.writeBytes(execute(decoded.value(), transaction));
+            replies.writeBytes(execute(decoded.value(), transaction, subscriber));
         }
         buffer.discard(consumed);
         tick();
@@ -131,13 +136,14 @@ final class RequestHandler {
         }
     }
 
-    void forget(Transaction transaction) {
+    void forget(Transaction transaction, Subscriber subscriber) {
         eval.forget(transaction);
+        eval.forget(subscriber);
     }
 
-    private byte[] execute(Object value, Transaction transaction) {
+    private byte[] execute(Object value, Transaction transaction, Subscriber subscriber) {
         try {
-            return eval.evalAndRespond(RedisCmd.fromTokens(Resp.toArrayString(value)), transaction);
+            return eval.evalAndRespond(RedisCmd.fromTokens(Resp.toArrayString(value)), transaction, subscriber);
         } catch (IllegalArgumentException e) {
             return Resp.encodeError("ERR " + e.getMessage());
         }
