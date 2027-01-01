@@ -68,6 +68,8 @@ Measured with Redis's own `redis-benchmark` against Redis 8.6.2, both with the A
 | `GET`, 16 commands per round trip | 2.17M ops/s | 1.12M ops/s (51%) |
 | Commands | 275 | 73 + 9 bloom filter commands |
 
+**Differential-fuzzed against Redis 8.6:** 1.4 million random commands (`scripts/fuzz.sh`) across 57 command types, every reply byte-identical, even float formatting and HyperLogLog bytes. See [how the fuzzer works](docs/benchmarks-and-compatibility.md#differential-fuzzing-against-real-redis) and the 12 bugs it found.
+
 Full tables (p50 / p99 latency for every command), where the gap comes from, memory, and a group-by-group compatibility map: **[docs/benchmarks-and-compatibility.md](docs/benchmarks-and-compatibility.md)**. Reproduce it with `scripts/benchmark.sh`.
 
 ## 🧠 What's inside
@@ -132,11 +134,16 @@ Open <http://localhost:3000/d/myredis> and watch the key count climb to the limi
 mvn test
 ```
 
-240 tests. Time and randomness are injected (`InstantSource`, `RandomGenerator`), so expiry, eviction and fsync timing are tested deterministically, without any `sleep()`. Several suites use vectors taken from real Redis 8.6 (HyperLogLog bytes, geohash scores, `KEYS` glob results).
+251 tests. Time and randomness are injected (`InstantSource`, `RandomGenerator`), so expiry, eviction and fsync timing are tested deterministically, without any `sleep()`. Several suites use vectors taken from real Redis 8.6 (HyperLogLog bytes, geohash scores, `KEYS` glob results).
+
+```bash
+scripts/fuzz.sh                      # 10 seeds x 20,000 random commands against a real redis-server
+SEEDS=50 scripts/fuzz.sh             # the full 1.4M-command run
+```
 
 ## 📚 The write-up
 
-Every step, every "why", and every question asked along the way is in **[docs/build-your-own-redis-in-java.md](docs/build-your-own-redis-in-java.md)**. 30 lessons, from RESP down to why an `embstr` is 44 bytes, how a HyperLogLog counts a million users in 12 KB, and why `write()` and `fsync()` are different promises.
+Every step, every "why", and every question asked along the way is in **[docs/build-your-own-redis-in-java.md](docs/build-your-own-redis-in-java.md)**. 33 lessons, from RESP down to why an `embstr` is 44 bytes, how a HyperLogLog counts a million users in 12 KB, and why `write()` and `fsync()` are different promises.
 
 ## 🙏 Credits
 

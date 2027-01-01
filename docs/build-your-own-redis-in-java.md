@@ -74,7 +74,7 @@ Every type has a **compact encoding** for small values and a **general one** for
 | List | `listpack`: one byte array, no pointers | Over 8 KB (and back below 4 KB) | `quicklist`: a linked list of 8 KB listpacks | 18 |
 | Set | `intset`: sorted numbers, binary search, 2/4/8 bytes each | A string arrives / over 512 numbers | `listpack` (≤ 128 members, each ≤ 64 bytes), then `hashtable` | 20 |
 | Sorted set | `listpack`: member, score, member, score… sorted | Over 128 members / a member over 64 bytes | `skiplist` + hash map (O(log n) order, O(1) score) | 21 |
-| Hash | `listpack`: field, value, field, value… | Over 128 fields / a field or value over 64 bytes | our own `Dict` with **incremental rehashing** | 23 |
+| Hash | `listpack`: field, value, field, value… | Over 512 fields / a field or value over 64 bytes | our own `Dict` with **incremental rehashing** | 23 |
 | Geo | *not a type*: a sorted set whose score is a 52-bit geohash | — | — | 22 |
 | HyperLogLog | *a string*: sparse run-length opcodes | Over 3,000 bytes / a register over 32 | dense: 16,384 × 6-bit registers = 12 KB | 25 |
 | Bloom filter | *a module type* (`MBbloom--`): one bit array | The layer reaches its capacity | another layer: 2× the capacity, ½ the error | 30 |
@@ -113,11 +113,13 @@ Every type has a **compact encoding** for small values and a **general one** for
 | | `Sds` | A growable string buffer with greedy preallocation |
 | | `HyperLogLog` | MurmurHash64A, sparse/dense registers, Ertl estimator |
 | | `BloomFilter` | Scalable layers, double hashing, dump/load |
+| | `Fpconv` | Redis's Grisu2 double printer, for scores and coordinates |
 | `storm` | `StormSet` | A load generator for the Grafana demo |
+| `fuzz` | `DifferentialFuzzer`, `CommandGenerator`, `RespClient` | Sends the same random commands to Redis and myredis and compares every reply |
 
 ### Where we are
 
-DiceDB's original series is finished (Lessons 1–17 and 19). Lists, sets, sorted sets, geo, hashes, string growth, HyperLogLog, LFU, `WATCH`, incremental AOF, keyspace commands and bloom filters (18, 20–30), a benchmark against real Redis (31) and Pub/Sub (32) are our own steps, built straight from Redis and RedisBloom. **The roadmap is complete.** See **Coming next** at the end for optional extras.
+DiceDB's original series is finished (Lessons 1–17 and 19). Lists, sets, sorted sets, geo, hashes, string growth, HyperLogLog, LFU, `WATCH`, incremental AOF, keyspace commands and bloom filters (18, 20–30), a benchmark against real Redis (31), Pub/Sub (32) and a differential fuzzer (33) are our own steps, built straight from Redis and RedisBloom. **The roadmap is complete.** See **Coming next** at the end for optional extras.
 
 ## Lesson 1: Project setup
 
@@ -2428,7 +2430,7 @@ HSET user:1 name ann age 30
       └── pair ───┘ └─ pair ──┘      insertion order kept; HGET scans the pairs
 ```
 
-Used while there are **≤ 128 fields, and every field and value ≤ 64 bytes** (`hash-max-listpack-entries`, `hash-max-listpack-value`). Past either limit it becomes a hashtable, and it never converts back.
+Used while there are **≤ 512 fields** (128 before Redis 8; the fuzzer in Lesson 33 caught this) **and every field and value ≤ 64 bytes** (`hash-max-listpack-entries`, `hash-max-listpack-value`). Past either limit it becomes a hashtable, and it never converts back.
 
 ### Big: a hash table, and why we wrote our own
 
@@ -2500,7 +2502,7 @@ The first version of `convertToDict()` set `dict = new Dict<>()` and *then* read
 
 | Decision | Why | Redis does |
 | --- | --- | --- |
-| Listpack while ≤ 128 fields, values ≤ 64 bytes | Packed and cache-friendly while small | Same defaults |
+| Listpack while ≤ 512 fields, values ≤ 64 bytes | Packed and cache-friendly while small | Same defaults as Redis 8 (Redis 7: 128) |
 | Our own `Dict` with two tables + `rehashidx` | `HashMap` resizes all at once; we must never block the loop | Same design (`dict.c`) |
 | Grow at load factor 1, shrink below 10% | Redis 7 thresholds | Same, plus a forced grow at load factor 5 if a fork is running |
 | One bucket per operation, up to 10 empty skips | Bounded work per command | Same, plus 1 ms rehash slices in `serverCron` |
@@ -3136,6 +3138,74 @@ During testing, the flood "never" triggered the limit. The bug was in my test: `
 | Pub/Sub commands are READ and never logged | Messages aren't data | Same |
 | Insertion order for `UNSUBSCRIBE` with no args | Predictable | Redis uses its dict's order; clients don't rely on it |
 
+## Lesson 33: A differential fuzzer, or letting Redis grade our homework
+
+Every test so far checked what *we* thought Redis does. A differential fuzzer checks what Redis *actually* does, on inputs nobody thought to try:
+
+```
+                      ┌──► Redis 8.6 ──► reply ──┐
+random command ───────┤                          ├──► identical bytes?  ✔ next
+(seeded, 8 shared     └──► myredis  ──► reply ──┘                       ✘ log the last N commands,
+ keys, every type)                                                         reset both, keep going
+
+every 250 commands ──► compare TYPE, OBJECT ENCODING and the full contents of every key
+```
+
+### Design choices
+
+- **A tiny keyspace** (8 keys shared by every type), so commands constantly collide: `PFADD` on a set, `HINCRBY` on a string, `GEOPOS` on a list.
+- **Values chosen to hit edges:** `+5`, `007`, `-0`, 2⁶³, `1e-5`, `inf`, empty strings, and 60–80 byte values that cross the 64-byte listpack limit.
+- **Bulk pushes** of 100–600 items, to cross the listpack → quicklist / intset → hashtable / 128 / 512 thresholds.
+- **Random truncation** of arguments to test arity errors, plus random `MULTI` blocks.
+- **Seeded**, so `--seed 19` replays the exact same run.
+- **Normalise only what Redis leaves unordered** (`SMEMBERS`, `HGETALL`, `KEYS`), and treat a positive `TTL` as just "positive". Everything else, error text included, must match byte for byte.
+
+### What it found: 12 bugs in the first hour
+
+The first run: **670 mismatches in 13 groups**. After the fixes: **50 seeds, 1,422,263 commands, 0 differences.**
+
+The interesting ones:
+
+**1. How Redis prints a double.** `ZSCORE` gave `1.0E-5` (Java) vs `0.00001` (Redis). Redis's `d2string` prints whole numbers below 2⁶² as integers, and everything else with `fpconv_dtoa`, a **Grisu2** implementation:
+
+```
+digits, K  = grisu2(value)          value ≈ digits × 10^K
+plain      if K ≥ 0 and the exponent < digits + 7        1e17 → 100000000000000000
+0.000ddd   if K < 0 and (K > -7 or exponent < 4)          1e-6 → 0.000001
+d.ddde±x   otherwise                                      1e-7 → 1e-7, 1e20 → 1e+20
+```
+
+Grisu2 is fast, but **not always shortest**. For about 1 in 1,260 random doubles it prints one digit more than needed (`5.429980548011108E172` becomes `5.4299805480111077e+172`). Java's `Double.toString` is always shortest, so to match Redis we ported Grisu2 itself, including its table of 87 cached powers of ten. We compute that table exactly with `BigInteger` and check it against the published values. Then 200,000 random doubles printed identically.
+
+**2. A compiler instruction.** `GEOPOS` differed in the 15th digit. It wasn't printing this time: the *number itself* differed. On Apple Silicon, clang compiles `min + x * scale` into a single **fused multiply-add** (one rounding instead of two). Java's `Math.fma` does the same, and all 6,000 coordinates now match.
+
+```
+Java:   t = x * scale  (round)  →  min + t  (round)     two roundings
+clang:  fma(x, scale, min)                (round)        one rounding  ← Redis
+```
+
+**3. The HyperLogLog cache bytes.** Bytes 8–15 of a HyperLogLog cache its last count. When the count goes stale, Redis sets **only the top bit of byte 15**, and the old count stays in the other bytes. We rebuilt the header with zeros. The result was the same `PFCOUNT`, but different bytes on disk and over `GET`.
+
+**4. Redis 8 changed a default.** `hash-max-listpack-entries` went from 128 to **512**. Our notes (Lesson 23) followed Redis 7.
+
+**5. Lists decide once per push, and estimate.** Redis checks `listpack bytes + raw lengths of the new values > 8 KB` once per `RPUSH`. It ignores each entry's 2-byte overhead, so a listpack can end up slightly over 8 KB. Inside a quicklist, each insert assumes 8 extra bytes. Copying both estimates made the node boundaries identical.
+
+**6. Undefined behaviour, observed.** A negative score converted to a `uint64` geohash is undefined in C. On ARM it becomes 0, so `GEOPOS` returns the south-west corner. Longitude exactly 180 makes the cell index 2²⁶, which spills into bit 53. Redis stores that score as is.
+
+**The fuzzer caught my bugs too.** Its first run "hung" because my generator could drop *every* argument and send an empty command, which Redis silently ignores. Its first flood test was also wrong: I declared `$4` for the 5-byte word `flood`.
+
+**One documented difference:** `APPEND` onto a HyperLogLog corrupts it. Redis edits sparse HyperLogLogs in place, so it can still `PFADD` into damaged bytes. We decode and re-encode, so we reject it. The fuzzer skips that case and reports how often.
+
+**Q: Isn't matching a compiler's FMA overkill?**
+For a server, yes: nobody depends on the 17th digit of a coordinate. For *proving* compatibility, no. Once the fuzzer reports zero differences, any future difference is a real regression, not noise we learned to ignore.
+
+| Decision | Why | Redis does |
+| --- | --- | --- |
+| Differential fuzzing against a real `redis-server` | Tests what Redis does, not what we believe | — |
+| Port Grisu2 rather than use `Double.toString` | Byte-identical floats, including its extra digits | `fpconv_dtoa` |
+| `Math.fma` in geohash decoding | Matches clang's contraction on ARM64 | FMA via `-ffp-contract=on` |
+| Skip `APPEND` onto HyperLogLogs in the fuzzer | A deliberate design difference (decode/re-encode) | Edits sparse bytes in place |
+
 ## Coming next
 
 **Where we are against DiceDB.** Arpit's original series ends at its commit 14 (transactions) plus `cc5fd95` (background `BGREWRITEAOF`), and we've done both. After that, DiceDB's history turns into community add-ons (custom queues and stacks, bloom filters) in late 2022, then a ground-up rewrite with hundreds of commits from 2024. Neither is worth porting commit by commit, so from here on **myredis follows Redis itself**.
@@ -3159,6 +3229,7 @@ Every choice where we did something different from DiceDB, or picked between rea
 
 | Lesson | Decision | Why | DiceDB / Redis does |
 | --- | --- | --- | --- |
+| 33 | Differential fuzzer; port Grisu2; `Math.fma` for geohash; Redis 8's 512-field hashes | 1.42M random commands byte-identical to Redis 8.6 | Same as Redis (ARM64 build) |
 | 32 | Pub/Sub with per-connection output queues and `OP_WRITE`; 32 MB subscriber limit | The server must write to clients that didn't ask, without ever blocking | Same as Redis |
 | 31 | `LRANGE` walks quicklist nodes; jar + CLI flags; `--maxkeys` unlimited by default | Found by benchmarking: 712 → 74,553 ops/s | Same as Redis |
 | 30 | Scalable bloom filter, double hashing, bits saved via `BF.LOADCHUNK` | Bounded error as it grows; items aren't kept | Same design as RedisBloom; its dump format differs |

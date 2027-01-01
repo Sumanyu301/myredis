@@ -151,6 +151,46 @@ Run myredis with a heap cap (`java -Xmx256m -jar target/myredis.jar`) to bound i
 | ACLs / `AUTH` / TLS | ✅ | ❌ |
 | Probabilistic: HyperLogLog, Bloom | ✅ (Bloom via module) | ✅ |
 
+## Differential fuzzing against real Redis
+
+Matching Redis on the commands we tried by hand is one thing. `scripts/fuzz.sh` checks the ones nobody thought to try:
+
+```
+ seeded random generator ──► same command ──► Redis 8.6  ──► reply ─┐
+  8 shared keys, every type,                                         ├─► equal?  no → log it with the last N commands,
+  WRONGTYPE collisions, MULTI,                                        │           reset both, keep going
+  bulk pushes across encoding  ──► same command ──► myredis ──► reply ─┘
+  thresholds, bad arities
+                           every 250 commands: TYPE, OBJECT ENCODING and the full contents of every key
+```
+
+- **Seeded:** a failure reproduces exactly with `--seed N`.
+- **Normalised only where Redis itself is unordered:** `SMEMBERS`, `HGETALL`, `KEYS` and friends are sorted before comparing. A positive `TTL` is compared as "positive". Everything else must match byte for byte, including error text.
+- **State checks** catch silent divergence: the same reply today, but different encodings or bytes underneath.
+
+**Result: 50 seeds, 1,422,263 commands across 57 command types, 0 differences.**
+
+### The 12 bugs it found
+
+| # | Bug | Redis does |
+| --- | --- | --- |
+| 1 | `PFADD` on a set said "not a valid HyperLogLog string" | That error is only for *strings*; other types get the normal `WRONGTYPE` |
+| 2 | An empty `PFADD` left the cached count marked fresh | Sets the stale bit (`0x80` in byte 15) even when nothing was added |
+| 3 | A stale cached count was zeroed | Only sets the top bit; the old count stays in the other 7 bytes |
+| 4 | A corrupt sparse HyperLogLog gave `WRONGTYPE` | Checks only the header up front; `INVALIDOBJ Corrupted HLL object detected` later |
+| 5 | `ZSCORE` printed `1.0E-5` | `0.00001`: Redis's own `fpconv_dtoa` (Grisu2) rules, ported exactly, including the ~0.08% of doubles where Grisu2 prints one digit more than necessary |
+| 6 | `GEOPOS` off in the 15th digit | clang fuses `min + x * scale` into one FMA instruction on Apple Silicon; we use `Math.fma` to match |
+| 7 | A negative score decoded as a huge geohash | Converting a negative double to `uint64` gives 0 on ARM |
+| 8 | Longitude exactly 180 was clamped | Redis lets the cell index overflow into the 53rd bit, and stores that score |
+| 9 | `HINCRBY k f +5` accepted `+5` | `string2ll` rejects a leading `+` |
+| 10 | Hashes converted at 128 fields | Redis 8 raised `hash-max-listpack-entries` to 512 |
+| 11 | Lists became quicklists a few bytes early | Decides once per push, estimating with raw lengths; a quicklist node gets a fixed 8-byte margin per insert |
+| 12 | `OBJECT ENCODING` with no key was queued inside `MULTI` | Each subcommand has its own arity, checked when queuing |
+
+**Known, documented difference:** `APPEND` onto a HyperLogLog corrupts it. Redis edits sparse HyperLogLogs in place, so a later `PFADD` can still succeed on the damaged bytes. We decode, update and re-encode, so we reject it. The fuzzer skips this case and counts how often it would have happened.
+
+**Platform note:** #6 and #7 match Redis **built for ARM64** (Homebrew on Apple Silicon). An x86-64 build doesn't fuse those operations, and converts negative doubles differently, so its last digit can differ there.
+
 ### What would close the gap fastest
 
 1. **Blocking commands (`BLPOP`):** a client parks until a key gets data. Pub/Sub already gave us the hard part: per-client output queues, so the server can write to a client that didn't just ask.
