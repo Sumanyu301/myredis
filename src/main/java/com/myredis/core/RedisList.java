@@ -27,20 +27,27 @@ public final class RedisList {
     }
 
     void pushHead(String value) {
-        growIntoQuicklistIfFull(value);
-        if (quicklist == null) {
-            listpack.pushHead(value);
-        } else {
-            quicklist.pushHead(value);
-        }
+        pushAll(List.of(value), true);
     }
 
     void pushTail(String value) {
-        growIntoQuicklistIfFull(value);
-        if (quicklist == null) {
-            listpack.pushTail(value);
-        } else {
-            quicklist.pushTail(value);
+        pushAll(List.of(value), false);
+    }
+
+    void pushAll(List<String> values, boolean head) {
+        growIntoQuicklistIfTooBig(values);
+        for (String value : values) {
+            if (quicklist == null) {
+                if (head) {
+                    listpack.pushHead(value);
+                } else {
+                    listpack.pushTail(value);
+                }
+            } else if (head) {
+                quicklist.pushHead(value);
+            } else {
+                quicklist.pushTail(value);
+            }
         }
     }
 
@@ -73,8 +80,15 @@ public final class RedisList {
         return listpack.values().subList((int) from, (int) to + 1);
     }
 
-    private void growIntoQuicklistIfFull(String value) {
-        if (quicklist == null && listpack.totalBytes() + Listpack.entryBytes(value) > maxListpackBytes) {
+    private void growIntoQuicklistIfTooBig(List<String> values) {
+        if (quicklist == null) {
+            long addedBytes = 0;
+            for (String value : values) {
+                addedBytes += value.length();
+            }
+            if (listpack.totalBytes() + addedBytes <= maxListpackBytes) {
+                return;
+            }
             quicklist = Quicklist.wrapping(listpack, maxListpackBytes);
             listpack = null;
         }
@@ -84,7 +98,7 @@ public final class RedisList {
         if (quicklist == null) {
             return;
         }
-        Listpack only = quicklist.soleListpackIfSmallerThan(maxListpackBytes / 2);
+        Listpack only = quicklist.soleListpackIfAtMost(maxListpackBytes / 2);
         if (only != null) {
             listpack = only;
             quicklist = null;

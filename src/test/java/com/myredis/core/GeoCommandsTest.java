@@ -47,7 +47,7 @@ class GeoCommandsTest {
     void geoposReturnsTheCentreOfTheCellNotTheExactInput() {
         sicily();
         String reply = run("GEOPOS", "Sicily", "Palermo", "Atlantis");
-        assertTrue(reply.startsWith("*2\r\n*2\r\n$18\r\n13.361389338970184\r\n$18\r\n38.115556395496299\r\n"), reply);
+        assertTrue(reply.startsWith("*2\r\n*2\r\n$18\r\n13.361389338970184\r\n$16\r\n38.1155563954963\r\n"), reply);
         assertTrue(reply.endsWith("*-1\r\n"), reply);
     }
 

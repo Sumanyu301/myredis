@@ -4,6 +4,8 @@ import java.util.Locale;
 
 final class Scores {
 
+    private static final double INTEGER_PRINTING_LIMIT = (double) (Long.MAX_VALUE / 2);
+
     private Scores() {
     }
 
@@ -32,9 +34,12 @@ final class Scores {
         if (score == Double.NEGATIVE_INFINITY) {
             return "-inf";
         }
-        if (score == Math.rint(score) && Math.abs(score) < 1e17) {
+        if (score == 0) {
+            return 1 / score < 0 ? "-0" : "0";
+        }
+        if (Math.abs(score) <= INTEGER_PRINTING_LIMIT && score == Math.rint(score)) {
             return Long.toString((long) score);
         }
-        return Double.toString(score);
+        return Fpconv.dtoa(score);
     }
 }

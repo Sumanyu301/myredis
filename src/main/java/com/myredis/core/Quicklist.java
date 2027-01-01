@@ -5,6 +5,8 @@ import java.util.List;
 
 final class Quicklist {
 
+    private static final int INSERT_ESTIMATE_OVERHEAD = 8;
+
     private static final class Node {
         final Listpack listpack;
         Node prev;
@@ -106,15 +108,15 @@ final class Quicklist {
         return values;
     }
 
-    Listpack soleListpackIfSmallerThan(int bytes) {
-        if (nodeCount == 1 && head.listpack.totalBytes() < bytes) {
+    Listpack soleListpackIfAtMost(int bytes) {
+        if (nodeCount == 1 && head.listpack.totalBytes() <= bytes) {
             return head.listpack;
         }
         return null;
     }
 
     private boolean fits(Node node, String value) {
-        return node.listpack.totalBytes() + Listpack.entryBytes(value) <= maxNodeBytes;
+        return node.listpack.totalBytes() + value.length() + INSERT_ESTIMATE_OVERHEAD <= maxNodeBytes;
     }
 
     private void linkAtHead(Node node) {

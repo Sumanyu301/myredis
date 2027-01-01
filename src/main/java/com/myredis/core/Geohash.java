@@ -25,11 +25,11 @@ final class Geohash {
         }
 
         double lonMin() {
-            return LONGITUDE_MIN + oddBits(bits) * lonWidth();
+            return Math.fma((double) oddBits(bits) / (1L << step), LONGITUDE_MAX - LONGITUDE_MIN, LONGITUDE_MIN);
         }
 
         double latMin() {
-            return LATITUDE_MIN + evenBits(bits) * latHeight();
+            return Math.fma((double) evenBits(bits) / (1L << step), LATITUDE_MAX - LATITUDE_MIN, LATITUDE_MIN);
         }
 
         double[] center() {
@@ -38,10 +38,10 @@ final class Geohash {
             long latIndex = evenBits(bits);
             double lonScale = LONGITUDE_MAX - LONGITUDE_MIN;
             double latScale = LATITUDE_MAX - LATITUDE_MIN;
-            double lonMin = LONGITUDE_MIN + (lonIndex / cells) * lonScale;
-            double lonMax = LONGITUDE_MIN + ((lonIndex + 1) / cells) * lonScale;
-            double latMin = LATITUDE_MIN + (latIndex / cells) * latScale;
-            double latMax = LATITUDE_MIN + ((latIndex + 1) / cells) * latScale;
+            double lonMin = Math.fma(lonIndex / cells, lonScale, LONGITUDE_MIN);
+            double lonMax = Math.fma((lonIndex + 1) / cells, lonScale, LONGITUDE_MIN);
+            double latMin = Math.fma(latIndex / cells, latScale, LATITUDE_MIN);
+            double latMax = Math.fma((latIndex + 1) / cells, latScale, LATITUDE_MIN);
             double lon = Math.min(LONGITUDE_MAX, Math.max(LONGITUDE_MIN, (lonMin + lonMax) / 2));
             double lat = Math.min(LATITUDE_MAX, Math.max(LATITUDE_MIN, (latMin + latMax) / 2));
             return new double[]{lon, lat};
@@ -71,6 +71,19 @@ final class Geohash {
         return new Cell(interleave(
                 offset(lat, LATITUDE_MIN, LATITUDE_MAX, step),
                 offset(lon, LONGITUDE_MIN, LONGITUDE_MAX, step)), step);
+    }
+
+    static long bitsOf(double score) {
+        if (!(score > 0)) {
+            return 0;
+        }
+        if (score >= 0x1p64) {
+            return -1L;
+        }
+        if (score >= 0x1p63) {
+            return (long) (score - 0x1p63) | Long.MIN_VALUE;
+        }
+        return (long) score;
     }
 
     static double[] decode(long score) {
@@ -134,8 +147,7 @@ final class Geohash {
     }
 
     private static long offset(double value, double min, double max, int step) {
-        long offset = (long) ((value - min) / (max - min) * (1L << step));
-        return Math.min(offset, (1L << step) - 1);
+        return (long) ((value - min) / (max - min) * (1L << step));
     }
 
     private static long interleave(long evenSource, long oddSource) {

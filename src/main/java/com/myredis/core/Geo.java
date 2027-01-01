@@ -1,7 +1,5 @@
 package com.myredis.core;
 
-import java.math.BigDecimal;
-import java.math.MathContext;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -49,7 +47,7 @@ final class Geo {
     }
 
     static String formatCoordinate(double value) {
-        return new BigDecimal(value).round(new MathContext(17)).stripTrailingZeros().toPlainString();
+        return Scores.format(value);
     }
 
     static List<Hit> search(RedisSortedSet zset, double lon, double lat, Shape shape) {
@@ -64,7 +62,7 @@ final class Geo {
         for (Geohash.Cell cell : Geohash.cellAndNeighbours(center)) {
             ScoreRange range = new ScoreRange(cell.minScore(), false, cell.maxScoreExclusive(), true);
             for (Skiplist.Entry entry : zset.rangeByScore(range)) {
-                long score = (long) entry.score();
+                long score = Geohash.bitsOf(entry.score());
                 double[] position = Geohash.decode(score);
                 double distance = distance(lon, lat, position[0], position[1]);
                 if (isInside(shape, lon, lat, position, distance)) {

@@ -18,6 +18,8 @@ final class HyperLogLog {
     static final int SPARSE_VAL_MAX_RUN = 4;
     static final int SPARSE_ZERO_MAX_RUN = 64;
     static final int SPARSE_XZERO_MAX_RUN = 16384;
+    private static final int CACHED_COUNT_OFFSET = 8;
+    private static final int CACHED_COUNT_BYTES = 8;
     static final byte DENSE = 0;
     static final byte SPARSE = 1;
     static final long HASH_SEED = 0xadc83b19L;
@@ -38,7 +40,7 @@ final class HyperLogLog {
         if (bytes[4] == DENSE) {
             return bytes.length == DENSE_BYTES;
         }
-        return bytes[4] == SPARSE && decodeSparse(bytes) != null;
+        return bytes[4] == SPARSE;
     }
 
     static boolean isSparse(byte[] bytes) {
@@ -46,7 +48,20 @@ final class HyperLogLog {
     }
 
     static byte[] registers(byte[] bytes) {
-        return isSparse(bytes) ? decodeSparse(bytes) : decodeDense(bytes);
+        if (!isSparse(bytes)) {
+            return decodeDense(bytes);
+        }
+        byte[] registers = decodeSparse(bytes);
+        if (registers == null) {
+            throw new CorruptedException();
+        }
+        return registers;
+    }
+
+    static final class CorruptedException extends RuntimeException {
+        CorruptedException() {
+            super(null, null, false, false);
+        }
     }
 
     static byte[] add(byte[] bytes, Iterable<String> elements, boolean[] changed) {
@@ -66,7 +81,7 @@ final class HyperLogLog {
             return bytes;
         }
         byte[] updated = isSparse(bytes) ? encodeSparseOrDense(registers) : encodeDense(registers);
-        invalidateCachedCount(updated);
+        markCachedCountStale(bytes, updated);
         return updated;
     }
 
@@ -251,8 +266,15 @@ final class HyperLogLog {
         return h;
     }
 
-    private static void invalidateCachedCount(byte[] bytes) {
+    static void invalidateCachedCount(byte[] bytes) {
         bytes[15] |= (byte) 0x80;
+    }
+
+    static void markCachedCountStale(byte[] previous, byte[] updated) {
+        if (previous != null) {
+            System.arraycopy(previous, CACHED_COUNT_OFFSET, updated, CACHED_COUNT_OFFSET, CACHED_COUNT_BYTES);
+        }
+        invalidateCachedCount(updated);
     }
 
     private static byte[] header(byte encoding, int totalBytes) {

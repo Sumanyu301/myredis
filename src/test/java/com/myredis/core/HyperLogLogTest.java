@@ -102,7 +102,7 @@ class HyperLogLogTest {
         run("SET", "s", "hello");
         assertEquals("-WRONGTYPE Key is not a valid HyperLogLog string value.\r\n", run("PFADD", "s", "x"));
         run("RPUSH", "l", "x");
-        assertEquals("-WRONGTYPE Key is not a valid HyperLogLog string value.\r\n", run("PFCOUNT", "l"));
+        assertEquals("-WRONGTYPE Operation against a key holding the wrong kind of value\r\n", run("PFCOUNT", "l"));
     }
 
     private String addUsers(String key, int n) {

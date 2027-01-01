@@ -57,14 +57,14 @@ class HashCommandsTest {
         assertEquals("$8\r\nlistpack\r\n", run("OBJECT", "ENCODING", "h"));
 
         List<String> args = new ArrayList<>(List.of("h"));
-        for (int i = 0; i < 128; i++) {
+        for (int i = 0; i < 512; i++) {
             args.add("f" + i);
             args.add("v" + i);
         }
         eval.evalAndRespond(new RedisCmd("HSET", args));
         assertEquals("$9\r\nhashtable\r\n", run("OBJECT", "ENCODING", "h"));
-        assertEquals(":129\r\n", run("HLEN", "h"));
-        assertEquals("$4\r\nv127\r\n", run("HGET", "h", "f127"));
+        assertEquals(":513\r\n", run("HLEN", "h"));
+        assertEquals("$4\r\nv511\r\n", run("HGET", "h", "f511"));
 
         run("HSET", "long", "f", "x".repeat(65));
         assertEquals("$9\r\nhashtable\r\n", run("OBJECT", "ENCODING", "long"));

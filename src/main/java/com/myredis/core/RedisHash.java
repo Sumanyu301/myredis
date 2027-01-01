@@ -6,7 +6,7 @@ import java.util.Map;
 
 public final class RedisHash {
 
-    public static final int DEFAULT_MAX_LISTPACK_ENTRIES = 128;
+    public static final int DEFAULT_MAX_LISTPACK_ENTRIES = 512;
     public static final int DEFAULT_MAX_LISTPACK_VALUE = 64;
 
     private final int maxListpackEntries;

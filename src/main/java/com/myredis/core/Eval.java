@@ -217,6 +217,13 @@ public final class Eval {
             transaction.abort();
             return wrongNumberOfArguments(cmd.cmd().toLowerCase(Locale.ROOT));
         }
+        if (cmd.cmd().equals("OBJECT")) {
+            byte[] invalid = invalidObjectSubcommand(cmd.args());
+            if (invalid != null) {
+                transaction.abort();
+                return invalid;
+            }
+        }
         transaction.queue(cmd);
         return Resp.encode("QUEUED", true);
     }
@@ -551,7 +558,7 @@ public final class Eval {
         return Resp.encodeInteger(incremented);
     }
 
-    private byte[] evalObject(List<String> args) {
+    private static byte[] invalidObjectSubcommand(List<String> args) {
         if (args.isEmpty()) {
             return wrongNumberOfArguments("object");
         }
@@ -562,6 +569,15 @@ public final class Eval {
         if (args.size() != 2) {
             return wrongNumberOfArguments("object|" + subcommand.toLowerCase(Locale.ROOT));
         }
+        return null;
+    }
+
+    private byte[] evalObject(List<String> args) {
+        byte[] invalid = invalidObjectSubcommand(args);
+        if (invalid != null) {
+            return invalid;
+        }
+        String subcommand = args.get(0).toUpperCase(Locale.ROOT);
         String key = args.get(1);
         RedisObject object = store.peek(key);
         if (object == null) {
@@ -919,13 +935,7 @@ public final class Eval {
             store.put(key, object);
         }
         RedisList list = object.list();
-        for (String value : args.subList(1, args.size())) {
-            if (head) {
-                list.pushHead(value);
-            } else {
-                list.pushTail(value);
-            }
-        }
+        list.pushAll(args.subList(1, args.size()), head);
         return Resp.encodeInteger(list.size());
     }
 
@@ -1257,7 +1267,7 @@ public final class Eval {
                 if (score == null) {
                     replies.add(Resp.encodeNilArray());
                 } else {
-                    double[] lonLat = Geohash.decode(score.longValue());
+                    double[] lonLat = Geohash.decode(Geohash.bitsOf(score));
                     replies.add(Resp.encodeArray(List.of(Geo.formatCoordinate(lonLat[0]), Geo.formatCoordinate(lonLat[1]))));
                 }
             }
@@ -1284,8 +1294,8 @@ public final class Eval {
             if (first == null || second == null) {
                 return Resp.encodeNil();
             }
-            double[] a = Geohash.decode(first.longValue());
-            double[] b = Geohash.decode(second.longValue());
+            double[] a = Geohash.decode(Geohash.bitsOf(first));
+            double[] b = Geohash.decode(Geohash.bitsOf(second));
             return Resp.encode(Geo.formatDistance(Geo.distance(a[0], a[1], b[0], b[1]), unitMeters), false);
         } catch (WrongTypeException e) {
             return wrongType();
@@ -1298,7 +1308,7 @@ public final class Eval {
             List<byte[]> replies = new ArrayList<>();
             for (String member : args.subList(1, args.size())) {
                 Double score = zset == null ? null : zset.score(member);
-                replies.add(score == null ? Resp.encodeNil() : Resp.encode(Geohash.toBase32(score.longValue()), false));
+                replies.add(score == null ? Resp.encodeNil() : Resp.encode(Geohash.toBase32(Geohash.bitsOf(score)), false));
             }
             return Resp.encodeArrayOfReplies(replies);
         } catch (WrongTypeException e) {
@@ -1394,7 +1404,7 @@ public final class Eval {
                 if (score == null) {
                     return Resp.encodeError("ERR could not decode requested zset member");
                 }
-                fromLonLat = Geohash.decode(score.longValue());
+                fromLonLat = Geohash.decode(Geohash.bitsOf(score));
             }
             List<Geo.Hit> hits = Geo.search(zset, fromLonLat[0], fromLonLat[1], shape);
             if (descending == null && count > 0 && !any) {
@@ -1530,7 +1540,7 @@ public final class Eval {
             return null;
         }
         if (!object.isString()) {
-            throw new NotAHyperLogLogException();
+            throw new WrongTypeException();
         }
         byte[] bytes = object.sds() != null ? object.sds().toBytes() : object.value().getBytes(StandardCharsets.ISO_8859_1);
         if (!HyperLogLog.isValid(bytes)) {
@@ -1559,12 +1569,19 @@ public final class Eval {
             }
             boolean[] changed = new boolean[1];
             byte[] updated = HyperLogLog.add(bytes, args.subList(1, args.size()), changed);
+            if (created && !changed[0]) {
+                HyperLogLog.invalidateCachedCount(updated);
+            }
             if (created || changed[0]) {
                 storeHyperLogLog(key, updated);
             }
             return Resp.encodeInteger(created || changed[0] ? 1 : 0);
+        } catch (WrongTypeException e) {
+            return wrongType();
         } catch (NotAHyperLogLogException e) {
             return notAHyperLogLog();
+        } catch (HyperLogLog.CorruptedException e) {
+            return Resp.encodeError("INVALIDOBJ Corrupted HLL object detected");
         }
     }
 
@@ -1593,8 +1610,12 @@ public final class Eval {
                 }
             }
             return Resp.encodeInteger(HyperLogLog.count(max));
+        } catch (WrongTypeException e) {
+            return wrongType();
         } catch (NotAHyperLogLogException e) {
             return notAHyperLogLog();
+        } catch (HyperLogLog.CorruptedException e) {
+            return Resp.encodeError("INVALIDOBJ Corrupted HLL object detected");
         }
     }
 
@@ -1602,6 +1623,7 @@ public final class Eval {
         try {
             byte[] max = new byte[HyperLogLog.REGISTERS];
             boolean anyDense = false;
+            byte[] destination = existingHyperLogLog(args.get(0));
             for (String key : args) {
                 byte[] bytes = existingHyperLogLog(key);
                 if (bytes != null) {
@@ -1610,11 +1632,15 @@ public final class Eval {
                 }
             }
             byte[] merged = anyDense ? HyperLogLog.encodeDense(max) : HyperLogLog.encodeSparseOrDense(max);
-            merged[15] |= (byte) 0x80;
+            HyperLogLog.markCachedCountStale(destination, merged);
             storeHyperLogLog(args.get(0), merged);
             return Resp.encode("OK", true);
+        } catch (WrongTypeException e) {
+            return wrongType();
         } catch (NotAHyperLogLogException e) {
             return notAHyperLogLog();
+        } catch (HyperLogLog.CorruptedException e) {
+            return Resp.encodeError("INVALIDOBJ Corrupted HLL object detected");
         }
     }
 
@@ -1628,8 +1654,12 @@ public final class Eval {
                 return Resp.encodeError("ERR The specified key does not exist");
             }
             return Resp.encode(HyperLogLog.isSparse(bytes) ? "sparse" : "dense", true);
+        } catch (WrongTypeException e) {
+            return wrongType();
         } catch (NotAHyperLogLogException e) {
             return notAHyperLogLog();
+        } catch (HyperLogLog.CorruptedException e) {
+            return Resp.encodeError("INVALIDOBJ Corrupted HLL object detected");
         }
     }
 
@@ -1742,12 +1772,10 @@ public final class Eval {
     }
 
     private byte[] evalHincrby(List<String> args) {
-        long increment;
-        try {
-            increment = Long.parseLong(args.get(2));
-        } catch (NumberFormatException e) {
+        if (!TypeEncoding.isCanonicalLong(args.get(2))) {
             return notAnInteger();
         }
+        long increment = Long.parseLong(args.get(2));
         try {
             RedisHash hash = hashForWrite(args.get(0));
             String current = hash.get(args.get(1));
